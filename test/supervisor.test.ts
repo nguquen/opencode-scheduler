@@ -24,9 +24,11 @@ afterEach(() => {
 function sandbox(job: Record<string, unknown>): Sandbox {
   const home = mkdtempSync("/tmp/opencode/supervisor-test-")
   sandboxes.push(home)
-  const scopeDir = join(home, ".config/opencode/scheduler/scopes", SCOPE)
+  // The supervisor takes its state root from its own folder.
+  const root = join(home, "state root")
+  const scopeDir = join(root, "scopes", SCOPE)
   mkdirSync(join(scopeDir, "jobs"), { recursive: true })
-  const script = join(home, "supervisor.pl")
+  const script = join(root, "supervisor.pl")
   writeFileSync(script, SUPERVISOR_SCRIPT)
   const jobPath = join(scopeDir, "jobs", `${SLUG}.json`)
   writeFileSync(jobPath, JSON.stringify({ scopeId: SCOPE, slug: SLUG, name: "Job", schedule: "* * * * *", workdir: home, ...job }))
@@ -35,7 +37,7 @@ function sandbox(job: Record<string, unknown>): Sandbox {
     jobPath,
     lockPath: join(scopeDir, "locks", `${SLUG}.json`),
     runsPath: join(scopeDir, "runs", `${SLUG}.jsonl`),
-    logPath: join(home, ".config/opencode/logs/scheduler", SCOPE, `${SLUG}.log`),
+    logPath: join(root, "logs", SCOPE, `${SLUG}.log`),
     script,
   }
 }
@@ -45,7 +47,13 @@ function shellJob(command: string, extra: Record<string, unknown> = {}): Record<
 }
 
 function start(box: Sandbox) {
-  return Bun.spawn(["perl", box.script, box.jobPath], { env: { ...process.env, HOME: box.home }, stdout: "ignore", stderr: "pipe" })
+  // The host's XDG_STATE_HOME must not leak in: the supervisor takes its root
+  // from its own folder, and an inherited value would only confuse the run.
+  return Bun.spawn(["perl", box.script, box.jobPath], {
+    env: { ...process.env, HOME: box.home, XDG_STATE_HOME: "" },
+    stdout: "ignore",
+    stderr: "pipe",
+  })
 }
 
 async function waitFor<T>(read: () => T | undefined, timeoutMs = 5_000): Promise<T> {
@@ -90,6 +98,16 @@ describe("supervisor.pl", () => {
     expect(job.lastRunError).toBeUndefined()
     expect(existsSync(box.lockPath)).toBe(false)
     expect(readFileSync(box.runsPath, "utf-8").trim().split("\n")).toHaveLength(1)
+    expect(readFileSync(box.logPath, "utf-8")).toContain("=== Scheduled run")
+    expect(existsSync(join(box.home, ".config"))).toBe(false)
+  })
+
+  test("writes its lock under the root it lives in", async () => {
+    const box = sandbox(shellJob("sleep 1"))
+    const proc = start(box)
+    expect(await childPid(box)).toBeGreaterThan(0)
+    await proc.exited
+    expect(existsSync(box.lockPath)).toBe(false)
   })
 
   test("does not recreate a job deleted during the run", async () => {

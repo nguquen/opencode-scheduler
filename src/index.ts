@@ -2,7 +2,8 @@
  * OpenCode Scheduler Plugin
  *
  * Schedule recurring jobs using launchd (Mac), systemd (Linux), schtasks (Windows), or cron fallback.
- * Jobs are stored under ~/.config/opencode/scheduler/ (scoped by workdir).
+ * State (jobs scoped by workdir, run history, logs, the supervisor) lives under
+ * $XDG_STATE_HOME/opencode-scheduler, else ~/.local/state/opencode-scheduler.
  *
  * Features:
  * - Survives reboots
@@ -17,8 +18,8 @@ import type { Plugin as PluginV2 } from "@opencode/plugin"
 
 type PluginV2Context = PluginV2.Context
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, unlinkSync, type FSWatcher } from "fs"
-import { basename, dirname, join, resolve as resolvePath } from "path"
-import { homedir, platform } from "os"
+import { basename, dirname, join, resolve as resolvePath, sep } from "path"
+import { homedir } from "os"
 import { execFileSync, execSync, spawn, type ChildProcess } from "child_process"
 import { fileURLToPath } from "url"
 import { nextCronRun, parseCronField, splitCronExpression, validateCronExpression } from "./cron"
@@ -31,15 +32,34 @@ import {
 } from "./invocation"
 import { SchedulerRpc, type JobState, type JobSummary } from "./rpc"
 import { SUPERVISOR_SCRIPT } from "./supervisor"
+import { commandRunner, hostPlatform } from "./host"
+import {
+  countUnfinishedTimers,
+  CRON_BEGIN,
+  CRON_END,
+  isPidAlive,
+  migrateState,
+  migrationPaths,
+  opencodeConfigDir,
+  readCrontab,
+  resolveStateRoot,
+  stateGate,
+} from "./state-dir"
 
-// Storage location - shared with other opencode tools
-const OPENCODE_CONFIG = join(homedir(), ".config", "opencode")
+// The config folder is only read: the config file, and legacy jobs.
+const OPENCODE_CONFIG = opencodeConfigDir(homedir())
 const LEGACY_JOBS_DIR = join(OPENCODE_CONFIG, "jobs")
-const LOGS_DIR = join(OPENCODE_CONFIG, "logs")
-const SCHEDULER_DIR = join(OPENCODE_CONFIG, "scheduler")
-const SCOPES_DIR = join(SCHEDULER_DIR, "scopes")
-const SUPERVISOR_PATH = join(SCHEDULER_DIR, "supervisor.pl")
 const SCHEDULER_CONFIG = join(OPENCODE_CONFIG, "opencode-scheduler.json")
+
+// Everything the scheduler writes.
+const STATE = resolveStateRoot(process.env, homedir())
+if (STATE.warning) console.warn(STATE.warning)
+if (STATE.unusable) console.error(STATE.unusable)
+const STATE_ROOT = STATE.root
+const LOGS_DIR = join(STATE_ROOT, "logs")
+const SCOPES_DIR = join(STATE_ROOT, "scopes")
+const SUPERVISOR_PATH = join(STATE_ROOT, "supervisor.pl")
+const MIGRATION = migrationPaths(homedir(), STATE_ROOT)
 
 // Platform detection
 // Set by the entry point the host calls. Decides which `opencode run` flags
@@ -47,9 +67,17 @@ const SCHEDULER_CONFIG = join(OPENCODE_CONFIG, "opencode-scheduler.json")
 // --command, --port and --share.
 let HOST_GENERATION: 1 | 2 = 1
 
-const IS_MAC = platform() === "darwin"
-const IS_LINUX = platform() === "linux"
-const IS_WINDOWS = platform() === "win32"
+function isMac(): boolean {
+  return hostPlatform() === "darwin"
+}
+
+function isLinux(): boolean {
+  return hostPlatform() === "linux"
+}
+
+function isWindows(): boolean {
+  return hostPlatform() === "win32"
+}
 
 // launchd paths (Mac)
 const LAUNCH_AGENTS_DIR = join(homedir(), "Library", "LaunchAgents")
@@ -62,12 +90,13 @@ const SYSTEMD_USER_DIR = join(homedir(), ".config", "systemd", "user")
 const WINDOWS_TASK_ROOT = "\\OpenCode"
 const WINDOWS_TASK_PREFIX = "opencode-job"
 
-// cron backend
-const CRON_MANAGED_PREFIX = "opencode-scheduler"
 
 // Ensure directory exists
 function ensureDir(dir: string) {
   if (!existsSync(dir)) {
+    // The state root holds prompts and model output: private, as the XDG spec
+    // says for a base directory it creates.
+    if ((dir === STATE_ROOT || dir.startsWith(`${STATE_ROOT}${sep}`)) && !existsSync(STATE_ROOT)) mkdirSync(STATE_ROOT, { recursive: true, mode: 0o700 })
     mkdirSync(dir, { recursive: true })
   }
 }
@@ -127,7 +156,7 @@ function scopeRunsDir(scopeId: string): string {
 }
 
 function scopeLogsDir(scopeId: string): string {
-  return join(LOGS_DIR, "scheduler", scopeId)
+  return join(LOGS_DIR, scopeId)
 }
 
 function jobFilePath(scopeId: string, slug: string): string {
@@ -143,7 +172,8 @@ function currentScopeId(): string {
 }
 
 function ensureSupervisorScript(): void {
-  ensureDir(SCHEDULER_DIR)
+  assertStateWritable()
+  ensureDir(STATE_ROOT)
   try {
     if (readFileSync(SUPERVISOR_PATH, "utf-8") === SUPERVISOR_SCRIPT) return
   } catch {}
@@ -156,7 +186,7 @@ function ensureSupervisorScript(): void {
 // Installed jobs run whatever supervisor.pl is on disk, so bring it up to date
 // when the plugin loads rather than waiting for the next schedule_job.
 function refreshSupervisorScript(): void {
-  if (!existsSync(SUPERVISOR_PATH)) return
+  if (stateBlocked() || !existsSync(SUPERVISOR_PATH)) return
   try {
     ensureSupervisorScript()
   } catch (error) {
@@ -168,6 +198,7 @@ function refreshSupervisorScript(): void {
 // which OpenCode 2 sends as the prompt twice. supervisor.pl only executes the
 // stored invocation, so rewrite it when the plugin loads.
 function migrateStoredInvocations(): void {
+  if (stateBlocked()) return
   try {
     migrateV2Invocations(SCOPES_DIR, (raw) => {
       const job = normalizeJob(raw)
@@ -177,6 +208,91 @@ function migrateStoredInvocations(): void {
   } catch (error) {
     console.error("[opencode-scheduler] cannot migrate job invocations:", error)
   }
+}
+
+// === STATE MIGRATION ===
+
+// Versions before 1.7.0 kept their state in the config folder. It is copied
+// to the state root once, at plugin start (see state-dir.ts).
+function runStateMigration(): void {
+  if (STATE.unusable) return
+  try {
+    migrateState({
+      home: homedir(),
+      root: STATE_ROOT,
+      platform: hostPlatform(),
+      version: loadPackageInfo().version,
+      supervisorScript: SUPERVISOR_SCRIPT,
+      cronAvailable: isCronAvailable,
+      hooks: {
+        loadJob: loadMigratedJob,
+        systemdService: createSystemdService,
+        launchdPlist: createLaunchdPlist,
+        cronEntry: createCronEntry,
+      },
+    })
+  } catch (error) {
+    console.error("[opencode-scheduler] state migration failed; retried at the next start:", error)
+  }
+}
+
+// Reads a migrated job without creating storage. Scope and slug come from its
+// path, so the timer keeps naming the same job file.
+function loadMigratedJob(scopeId: string, slug: string): Job | null {
+  const path = jobFilePath(scopeId, slug)
+  if (!existsSync(path)) return null
+  try {
+    const job = normalizeJob(JSON.parse(readFileSync(path, "utf-8")))
+    return job ? { ...job, scopeId, slug } : null
+  } catch {
+    return null
+  }
+}
+
+// True while nothing may create or change the state root: another process is
+// migrating it, or the old state is not copied yet.
+function stateBlocked(): boolean {
+  if (STATE.unusable) return true
+  const gate = stateGate(MIGRATION).kind
+  return gate === "in-progress" || gate === "not-copied"
+}
+
+function assertStateWritable(): void {
+  const blocked = stateGateMessage("list_jobs")
+  if (blocked) throw new Error(blocked)
+}
+
+function unfinishedTimerCount(): number {
+  return countUnfinishedTimers(MIGRATION, hostPlatform(), isCronAvailable)
+}
+
+const MUTATING_TOOLS = new Set(["schedule_job", "update_job", "delete_job", "run_job", "cleanup_global"])
+
+function unfinishedMessage(count: number): string {
+  return `the scheduler state migration to ${STATE_ROOT} is not finished: ${count} timer(s) still use the old supervisor; it is retried at the next plugin start`
+}
+
+// The error a tool returns instead of running, or undefined when it may run.
+// Every tool waits for the copy; only mutations wait for the timers.
+function stateGateMessage(name: string): string | undefined {
+  if (STATE.unusable) return STATE.unusable
+  const gate = stateGate(MIGRATION)
+  switch (gate.kind) {
+    case "in-progress":
+      return `State migration in progress: OpenCode process ${gate.pid} is moving the scheduler state to ${STATE_ROOT}. Try again in a moment.`
+    case "not-copied":
+      return `The scheduler state migration has not finished: the state in ${MIGRATION.oldScheduler} is not copied to ${STATE_ROOT} yet. It is retried at the next plugin start.`
+    case "unfinished":
+      if (!MUTATING_TOOLS.has(name)) return undefined
+      return `Jobs cannot be changed yet: ${unfinishedMessage(unfinishedTimerCount())}.`
+    default:
+      return undefined
+  }
+}
+
+function stateWarningLine(): string | undefined {
+  if (stateGate(MIGRATION).kind !== "unfinished") return undefined
+  return `Note: ${unfinishedMessage(unfinishedTimerCount())}.`
 }
 
 // Job type
@@ -528,8 +644,24 @@ function escapePlistString(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
-function escapeSystemdArg(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+// The environment every installed timer sets: PATH, and XDG_STATE_HOME when the
+// state root came from it, so the `opencode run` a timer starts resolves the
+// same root.
+function timerEnvironment(): [string, string][] {
+  const env: [string, string][] = [["PATH", getEnhancedPath()]]
+  if (STATE.xdgStateHome) env.push(["XDG_STATE_HOME", STATE.xdgStateHome])
+  return env
+}
+
+// systemd expands %-specifiers in most settings.
+function escapeSystemdSpecifiers(value: string): string {
+  return value.replace(/%/g, "%%")
+}
+
+// A quoted word of ExecStart= or Environment=. ExecStart= also expands $VAR.
+function escapeSystemdArg(value: string, options: { dollar?: boolean } = {}): string {
+  const escaped = escapeSystemdSpecifiers(value.replace(/\\/g, "\\\\").replace(/"/g, '\\"'))
+  return options.dollar ? escaped.replace(/\$/g, "$$$$") : escaped
 }
 
 function renderLaunchdCalendar(calendar: Record<string, number>): string {
@@ -790,7 +922,9 @@ function createLaunchdPlist(job: Job): string {
 
   // Use workdir if specified, otherwise default to home directory
   const workdir = job.workdir || homedir()
-  const enhancedPath = getEnhancedPath()
+  const environmentXml = timerEnvironment()
+    .map(([key, value]) => `    <key>${key}</key>\n    <string>${escapePlistString(value)}</string>`)
+    .join("\n")
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -804,8 +938,7 @@ function createLaunchdPlist(job: Job): string {
   
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key>
-    <string>${enhancedPath}</string>
+${environmentXml}
   </dict>
   
   <key>ProgramArguments</key>
@@ -817,10 +950,10 @@ ${programArgumentsXml}
 ${calendarXml}
   
   <key>StandardOutPath</key>
-  <string>${logFilePath}</string>
+  <string>${escapePlistString(logFilePath)}</string>
   
   <key>StandardErrorPath</key>
-  <string>${logFilePath}</string>
+  <string>${escapePlistString(logFilePath)}</string>
   
   <key>RunAtLoad</key>
   <false/>
@@ -845,13 +978,13 @@ function installLaunchdJob(job: Job): void {
 
   // Unload if exists
   try {
-    execSync(`launchctl unload "${plistPath}" 2>/dev/null`, { stdio: "ignore" })
+    commandRunner().run("launchctl", ["unload", plistPath])
   } catch {}
 
   // Also unload legacy label (pre-scope)
   if (existsSync(legacyPlistPath)) {
     try {
-      execSync(`launchctl unload "${legacyPlistPath}" 2>/dev/null`, { stdio: "ignore" })
+      commandRunner().run("launchctl", ["unload", legacyPlistPath])
     } catch {}
   }
 
@@ -860,7 +993,7 @@ function installLaunchdJob(job: Job): void {
   writeFileSync(plistPath, plist)
 
   // Load
-  execSync(`launchctl load "${plistPath}"`)
+  commandRunner().run("launchctl", ["load", plistPath])
 }
 
 function uninstallLaunchdJob(job: Job): void {
@@ -874,7 +1007,7 @@ function uninstallLaunchdJob(job: Job): void {
   for (const plistPath of [scopedPlistPath, legacyPlistPath]) {
     if (!existsSync(plistPath)) continue
     try {
-      execSync(`launchctl unload "${plistPath}"`, { stdio: "ignore" })
+      commandRunner().run("launchctl", ["unload", plistPath])
     } catch {}
     try {
       unlinkSync(plistPath)
@@ -889,22 +1022,25 @@ function createSystemdService(job: Job): string {
   const logFilePath = scopedLogPath(scopeId, job.slug)
   const jobPath = jobFilePath(scopeId, job.slug)
   const workdir = job.workdir || homedir()
-  const enhancedPath = getEnhancedPath()
 
   const execStart = ["/usr/bin/perl", SUPERVISOR_PATH, jobPath]
-    .map((arg) => `"${escapeSystemdArg(arg)}"`)
+    .map((arg) => `"${escapeSystemdArg(arg, { dollar: true })}"`)
     .join(" ")
+  const environment = timerEnvironment()
+    .map(([key, value]) => `Environment="${escapeSystemdArg(`${key}=${value}`)}"`)
+    .join("\n")
+  const logPath = escapeSystemdSpecifiers(logFilePath)
 
   return `[Unit]
-Description=OpenCode Job: ${job.name}
+Description=OpenCode Job: ${escapeSystemdSpecifiers(job.name)}
 
 [Service]
 Type=oneshot
-WorkingDirectory=${workdir}
-Environment="PATH=${enhancedPath}"
+WorkingDirectory=${escapeSystemdSpecifiers(workdir)}
+${environment}
 ExecStart=${execStart}
-StandardOutput=append:${logFilePath}
-StandardError=append:${logFilePath}
+StandardOutput=append:${logPath}
+StandardError=append:${logPath}
 
 [Install]
 WantedBy=default.target
@@ -947,8 +1083,8 @@ function installSystemdJob(job: Job): void {
 
   // Also stop/disable legacy units (pre-scope)
   try {
-    execSync(`systemctl --user stop opencode-job-${job.slug}.timer`, { stdio: "ignore" })
-    execSync(`systemctl --user disable opencode-job-${job.slug}.timer`, { stdio: "ignore" })
+    commandRunner().run("systemctl", ["--user", "stop", `opencode-job-${job.slug}.timer`])
+    commandRunner().run("systemctl", ["--user", "disable", `opencode-job-${job.slug}.timer`])
   } catch {}
 
   // Write service and timer
@@ -956,16 +1092,16 @@ function installSystemdJob(job: Job): void {
   writeFileSync(timerPath, createSystemdTimer(job))
 
   // Reload and enable
-  execSync("systemctl --user daemon-reload")
-  execSync(`systemctl --user enable opencode-job-${scopeId}-${job.slug}.timer`)
-  execSync(`systemctl --user start opencode-job-${scopeId}-${job.slug}.timer`)
+  commandRunner().run("systemctl", ["--user", "daemon-reload"])
+  commandRunner().run("systemctl", ["--user", "enable", `opencode-job-${scopeId}-${job.slug}.timer`])
+  commandRunner().run("systemctl", ["--user", "start", `opencode-job-${scopeId}-${job.slug}.timer`])
 }
 
 // Persistent=true timers keep their last trigger time here. It outlives the
 // unit files, so it has to be removed explicitly.
 function removeSystemdTimerStamp(timerUnit: string): void {
   try {
-    execSync(`systemctl --user clean --what=state ${timerUnit}`, { stdio: "ignore" })
+    commandRunner().run("systemctl", ["--user", "clean", "--what=state", timerUnit])
   } catch {}
   const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
   try {
@@ -982,7 +1118,7 @@ function uninstallSystemdJob(job: Job): void {
   for (const timerUnit of [scopedTimerUnit, legacyTimerUnit]) {
     for (const action of ["stop", "disable"]) {
       try {
-        execSync(`systemctl --user ${action} ${timerUnit}`, { stdio: "ignore" })
+        commandRunner().run("systemctl", ["--user", action, timerUnit])
       } catch {}
     }
     removeSystemdTimerStamp(timerUnit)
@@ -1002,7 +1138,7 @@ function uninstallSystemdJob(job: Job): void {
   }
 
   try {
-    execSync("systemctl --user daemon-reload", { stdio: "ignore" })
+    commandRunner().run("systemctl", ["--user", "daemon-reload"])
   } catch {}
 }
 
@@ -1014,7 +1150,7 @@ function installWindowsJob(job: Job): void {
 
   const taskDefinitions = cronToWindowsTaskDefinitions(job)
   for (const task of taskDefinitions) {
-    execFileSync("schtasks", task.args, { stdio: "ignore" })
+    commandRunner().run("schtasks", task.args)
   }
 }
 
@@ -1031,7 +1167,7 @@ function uninstallWindowsJob(job: Job): void {
 
   for (const taskName of candidates) {
     try {
-      execFileSync("schtasks", ["/Delete", "/TN", taskName, "/F"], { stdio: "ignore" })
+      commandRunner().run("schtasks", ["/Delete", "/TN", taskName, "/F"])
     } catch {}
   }
 }
@@ -1041,25 +1177,14 @@ function uninstallWindowsJob(job: Job): void {
 type SchedulerBackend = "launchd" | "systemd" | "schtasks" | "cron"
 
 function isCommandAvailable(command: string): boolean {
-  try {
-    execSync(`command -v ${command}`, {
-      stdio: "ignore",
-      env: buildRunEnvironment(),
-    })
-    return true
-  } catch {
-    return false
-  }
+  return commandRunner().exists(command, { env: buildRunEnvironment() })
 }
 
 function isSystemdUserAvailable(): boolean {
-  if (!IS_LINUX) return false
+  if (!isLinux()) return false
   if (!isCommandAvailable("systemctl")) return false
   try {
-    execSync("systemctl --user show-environment", {
-      stdio: "ignore",
-      env: buildRunEnvironment(),
-    })
+    commandRunner().run("systemctl", ["--user", "show-environment"], { env: buildRunEnvironment() })
     return true
   } catch {
     return false
@@ -1067,7 +1192,7 @@ function isSystemdUserAvailable(): boolean {
 }
 
 function isCronAvailable(): boolean {
-  if (IS_WINDOWS) return false
+  if (isWindows()) return false
   return isCommandAvailable("crontab")
 }
 
@@ -1081,44 +1206,28 @@ function cronLegacyBlockId(job: Job): string {
 }
 
 function cronBlockStart(id: string): string {
-  return `# BEGIN ${CRON_MANAGED_PREFIX} ${id}`
+  return `${CRON_BEGIN}${id}`
 }
 
 function cronBlockEnd(id: string): string {
-  return `# END ${CRON_MANAGED_PREFIX} ${id}`
+  return `${CRON_END}${id}`
 }
 
 function shellEscapeDoubleQuoted(value: string): string {
   return value.replace(/(["\\$`])/g, "\\$1")
 }
 
-function readUserCrontab(): string {
-  try {
-    return execFileSync("crontab", ["-l"], { encoding: "utf-8" }) as string
-  } catch (error) {
-    const status = typeof error === "object" && error !== null ? (error as { status?: number }).status : undefined
-    const stderrValue =
-      typeof error === "object" && error !== null && "stderr" in error
-        ? (error as { stderr?: string | Buffer }).stderr
-        : undefined
-    const stderr = Buffer.isBuffer(stderrValue) ? stderrValue.toString("utf-8") : (stderrValue ?? "")
-    const noCrontab = status === 1 && (!stderr.trim() || /no crontab/i.test(stderr))
-    if (noCrontab) return ""
-    throw error
-  }
-}
-
 function writeUserCrontab(content: string): void {
   const normalized = content.trim()
   const input = normalized ? `${normalized}\n` : ""
-  execFileSync("crontab", ["-"], { input })
+  commandRunner().run("crontab", ["-"], { input })
 }
 
 function stripManagedCronBlocks(content: string, blockIds: Set<string>): { content: string; removed: number } {
   const lines = content ? content.split(/\r?\n/) : []
   const retained: string[] = []
-  const prefix = `# BEGIN ${CRON_MANAGED_PREFIX} `
-  const endPrefix = `# END ${CRON_MANAGED_PREFIX} `
+  const prefix = CRON_BEGIN
+  const endPrefix = CRON_END
   let removed = 0
 
   for (let index = 0; index < lines.length; ) {
@@ -1159,12 +1268,13 @@ function createCronEntry(job: Job): string {
   const scopeId = job.scopeId || deriveScopeId(job.workdir || homedir())
   const jobPath = jobFilePath(scopeId, job.slug)
   const logFilePath = scopedLogPath(scopeId, job.slug)
-  const escapedSupervisor = shellEscapeDoubleQuoted(SUPERVISOR_PATH)
-  const escapedJobPath = shellEscapeDoubleQuoted(jobPath)
-  const escapedLogPath = shellEscapeDoubleQuoted(logFilePath)
-  const escapedPath = shellEscapeDoubleQuoted(getEnhancedPath())
+  // cron turns an unescaped % into a newline.
+  const quote = (value: string) => `"${shellEscapeDoubleQuoted(value).replace(/%/g, "\\%")}"`
+  const environment = timerEnvironment()
+    .map(([key, value]) => `${key}=${quote(value)}`)
+    .join(" ")
 
-  return `${job.schedule} PATH="${escapedPath}" /usr/bin/perl "${escapedSupervisor}" "${escapedJobPath}" >> "${escapedLogPath}" 2>&1`
+  return `${job.schedule} ${environment} /usr/bin/perl ${quote(SUPERVISOR_PATH)} ${quote(jobPath)} >> ${quote(logFilePath)} 2>&1`
 }
 
 function installCronJob(job: Job): void {
@@ -1178,7 +1288,7 @@ function installCronJob(job: Job): void {
   ensureSupervisorScript()
 
   const blockId = cronBlockId(job)
-  const current = readUserCrontab()
+  const current = readCrontab()
   const stripped = stripManagedCronBlocks(current, new Set([blockId, cronLegacyBlockId(job)]))
   const block = [cronBlockStart(blockId), createCronEntry(job), cronBlockEnd(blockId)].join("\n")
   const next = [stripped.content.trim(), block].filter(Boolean).join("\n\n")
@@ -1188,26 +1298,26 @@ function installCronJob(job: Job): void {
 function uninstallCronJob(job: Job): void {
   if (!isCronAvailable()) return
 
-  const current = readUserCrontab()
+  const current = readCrontab()
   const stripped = stripManagedCronBlocks(current, new Set([cronBlockId(job), cronLegacyBlockId(job)]))
   if (stripped.removed === 0) return
   writeUserCrontab(stripped.content)
 }
 
 function resolveSchedulerBackend(): SchedulerBackend {
-  if (IS_MAC) return "launchd"
-  if (IS_WINDOWS) return "schtasks"
+  if (isMac()) return "launchd"
+  if (isWindows()) return "schtasks"
   if (isSystemdUserAvailable()) return "systemd"
   if (isCronAvailable()) return "cron"
 
-  if (IS_LINUX) {
+  if (isLinux()) {
     throw new Error(
       "No supported scheduler backend found: systemd --user is unavailable and `crontab` is not installed."
     )
   }
 
   throw new Error(
-    `Unsupported platform: ${platform()}. Supported platforms: macOS (launchd), Linux (systemd or cron), Windows, and POSIX systems with cron.`
+    `Unsupported platform: ${hostPlatform()}. Supported platforms: macOS (launchd), Linux (systemd or cron), Windows, and POSIX systems with cron.`
   )
 }
 
@@ -1234,17 +1344,17 @@ function installJob(job: Job): SchedulerBackend {
 }
 
 function uninstallJob(job: Job): void {
-  if (IS_MAC) {
+  if (isMac()) {
     uninstallLaunchdJob(job)
     return
   }
 
-  if (IS_WINDOWS) {
+  if (isWindows()) {
     uninstallWindowsJob(job)
     return
   }
 
-  if (IS_LINUX) {
+  if (isLinux()) {
     uninstallSystemdJob(job)
     uninstallCronJob(job)
     return
@@ -1256,7 +1366,7 @@ function uninstallJob(job: Job): void {
 // === JOB STORAGE ===
 
 function ensureScopeStorage(scopeId: string): void {
-  ensureDir(SCHEDULER_DIR)
+  assertStateWritable()
   ensureDir(SCOPES_DIR)
   ensureDir(scopeJobsDir(scopeId))
   ensureDir(scopeLocksDir(scopeId))
@@ -1290,6 +1400,7 @@ function loadAllScopedJobs(scopeId: string): Job[] {
 }
 
 function listScopeIds(): string[] {
+  assertStateWritable()
   ensureDir(SCOPES_DIR)
   try {
     return readdirSync(SCOPES_DIR)
@@ -1315,8 +1426,9 @@ function loadAllJobsAcrossScopes(): Job[] {
   return out
 }
 
+// Legacy jobs are only read, from the config folder; the scheduler never
+// creates, rewrites or deletes them.
 function loadLegacyJob(slug: string): Job | null {
-  ensureDir(LEGACY_JOBS_DIR)
   const path = join(LEGACY_JOBS_DIR, `${slug}.json`)
   if (!existsSync(path)) return null
   try {
@@ -1327,7 +1439,7 @@ function loadLegacyJob(slug: string): Job | null {
 }
 
 function loadAllLegacyJobs(): Job[] {
-  ensureDir(LEGACY_JOBS_DIR)
+  if (!existsSync(LEGACY_JOBS_DIR)) return []
   const files = readdirSync(LEGACY_JOBS_DIR).filter((f) => f.endsWith(".json"))
   return files
     .map((f) => {
@@ -1446,7 +1558,7 @@ async function stopJobRuns(job: Job): Promise<string[]> {
   const lockPath = join(scopeLocksDir(scopeId), `${job.slug}.json`)
   const lock = readLockFile(lockPath)
   const running = lock !== null && isPidAlive(lock.pid)
-  const services = IS_LINUX
+  const services = isLinux()
     ? [`opencode-job-${scopeId}-${job.slug}.service`, `opencode-job-${job.slug}.service`]
     : []
   // Also cancels a start the timer queued just before it was stopped, which
@@ -1454,7 +1566,7 @@ async function stopJobRuns(job: Job): Promise<string[]> {
   // this works after its file is gone.
   for (const service of services) {
     try {
-      execSync(`systemctl --user stop ${service}`, { stdio: "ignore", timeout: 30_000 })
+      commandRunner().run("systemctl", ["--user", "stop", service], { timeout: 30_000 })
     } catch {}
   }
   if (lock && running) {
@@ -1475,7 +1587,7 @@ async function stopJobRuns(job: Job): Promise<string[]> {
   // A stopped run leaves its service in the failed list; the unit is gone.
   for (const service of services) {
     try {
-      execSync(`systemctl --user reset-failed ${service}`, { stdio: "ignore" })
+      commandRunner().run("systemctl", ["--user", "reset-failed", service])
     } catch {}
   }
 
@@ -1499,12 +1611,16 @@ interface GlobalCleanupExecution {
   includeHistory: boolean
   removed: {
     scopedJobDefinitions: string[]
-    legacyJobDefinitions: string[]
     locks: string[]
     runHistory: string[]
     logs: string[]
     launchdUnits: string[]
     systemdUnits: string[]
+  }
+  // Legacy definitions live in the config folder, which the scheduler does
+  // not write to; they are left for the user to remove.
+  leftInPlace: {
+    legacyJobDefinitions: string[]
   }
   errors: string[]
 }
@@ -1552,16 +1668,15 @@ function buildGlobalCleanupPlan(includeHistory: boolean): GlobalCleanupPlan {
     ? scopeIds.flatMap((scopeId) => listDirectoryFiles(scopeRunsDir(scopeId), { suffix: ".jsonl" }))
     : []
 
-  const schedulerLogsRoot = join(LOGS_DIR, "scheduler")
-  const logScopeIds = listDirectoryNames(schedulerLogsRoot)
+  const logScopeIds = listDirectoryNames(LOGS_DIR)
   const logPaths = includeHistory
-    ? logScopeIds.flatMap((scopeId) => listDirectoryFiles(join(schedulerLogsRoot, scopeId), { suffix: ".log" }))
+    ? logScopeIds.flatMap((scopeId) => listDirectoryFiles(join(LOGS_DIR, scopeId), { suffix: ".log" }))
     : []
 
-  const launchdPaths = IS_MAC
+  const launchdPaths = isMac()
     ? listDirectoryFiles(LAUNCH_AGENTS_DIR, { prefix: `${LAUNCHD_PREFIX}.`, suffix: ".plist" })
     : []
-  const systemdPaths = IS_LINUX
+  const systemdPaths = isLinux()
     ? [
         ...listDirectoryFiles(SYSTEMD_USER_DIR, { prefix: "opencode-job-", suffix: ".service" }),
         ...listDirectoryFiles(SYSTEMD_USER_DIR, { prefix: "opencode-job-", suffix: ".timer" }),
@@ -1620,7 +1735,6 @@ function executeGlobalCleanup(plan: GlobalCleanupPlan, options: { dryRun: boolea
 
   const removed = {
     scopedJobDefinitions: removeOrPreview(plan.scopedJobDefinitionPaths),
-    legacyJobDefinitions: removeOrPreview(plan.legacyJobDefinitionPaths),
     locks: removeOrPreview(plan.lockPaths),
     runHistory: options.includeHistory ? removeOrPreview(plan.runHistoryPaths) : [],
     logs: options.includeHistory ? removeOrPreview(plan.logPaths) : [],
@@ -1632,6 +1746,7 @@ function executeGlobalCleanup(plan: GlobalCleanupPlan, options: { dryRun: boolea
     dryRun,
     includeHistory: options.includeHistory,
     removed,
+    leftInPlace: { legacyJobDefinitions: plan.legacyJobDefinitionPaths.filter((path) => existsSync(path)) },
     errors,
   }
 }
@@ -1646,23 +1761,24 @@ function formatGlobalCleanupOutput(execution: GlobalCleanupExecution): string {
     `Global scheduler cleanup: ${mode}`,
     "",
     formatCleanupLine("Scoped job definitions", execution.removed.scopedJobDefinitions.length, `${SCOPES_DIR}/*/jobs`),
-    formatCleanupLine("Legacy job definitions", execution.removed.legacyJobDefinitions.length, LEGACY_JOBS_DIR),
+    `- Legacy job definitions left in place: ${execution.leftInPlace.legacyJobDefinitions.length} (${LEGACY_JOBS_DIR}; remove them by hand)`,
+    ...execution.leftInPlace.legacyJobDefinitions.map((path) => `  - ${path}`),
     formatCleanupLine("Lock files", execution.removed.locks.length, `${SCOPES_DIR}/*/locks`),
   ]
 
   if (execution.includeHistory) {
     lines.push(formatCleanupLine("Run history", execution.removed.runHistory.length, `${SCOPES_DIR}/*/runs`))
-    lines.push(formatCleanupLine("Logs", execution.removed.logs.length, `${LOGS_DIR}/scheduler/*`))
+    lines.push(formatCleanupLine("Logs", execution.removed.logs.length, `${LOGS_DIR}/*`))
   } else {
     lines.push("- Run history: skipped (set includeHistory=true)")
     lines.push("- Logs: skipped (set includeHistory=true)")
   }
 
-  if (IS_MAC) {
+  if (isMac()) {
     lines.push(formatCleanupLine("launchd plists", execution.removed.launchdUnits.length, LAUNCH_AGENTS_DIR))
   }
 
-  if (IS_LINUX) {
+  if (isLinux()) {
     lines.push(formatCleanupLine("systemd units", execution.removed.systemdUnits.length, SYSTEMD_USER_DIR))
   }
 
@@ -2315,16 +2431,6 @@ function describeCron(cron: string): string {
   return cron
 }
 
-function isPidAlive(pid: unknown): boolean {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // EPERM: the process exists but belongs to another user.
-    return (error as NodeJS.ErrnoException).code === "EPERM"
-  }
-}
 
 function hasLiveLock(scopeId: string, slug: string): boolean {
   try {
@@ -2717,7 +2823,7 @@ Commands:
         args: {
           source: tool.schema.string().optional().describe("Filter by source app (e.g. 'marketplace')"),
           allScopes: tool.schema.boolean().optional().describe("List jobs across all scopes."),
-          includeLegacy: tool.schema.boolean().optional().describe("Include legacy jobs from ~/.config/opencode/jobs"),
+          includeLegacy: tool.schema.boolean().optional().describe("Include legacy jobs, read from ~/.config/opencode/jobs"),
           scopeRoot: tool.schema
             .string()
             .describe("The project root directory for scoping. Always provide this to ensure correct project scoping — the server default may not match the active project."),
@@ -2741,11 +2847,14 @@ Commands:
             jobs = jobs.filter((j) => j.source === args.source || j.slug.startsWith(`${args.source}-`))
           }
 
+          const warning = stateWarningLine()
+          const withWarning = (text: string) => (warning ? `${text}\n\n${warning}` : text)
+
           if (jobs.length === 0) {
             const message = args.source
               ? `No jobs found for "${args.source}".`
               : 'No scheduled jobs yet.\n\nTry: "Schedule a daily job at 9am to search for standing desks"'
-            return okResult(format, message, { jobs: [] })
+            return okResult(format, withWarning(message), { jobs: [], warning })
           }
 
           const lines = jobs.map((j, i) => {
@@ -2770,7 +2879,7 @@ Commands:
           })
 
 
-          return okResult(format, `Scheduled Jobs\n\n${lines.join("\n\n")}`, { jobs })
+          return okResult(format, withWarning(`Scheduled Jobs\n\n${lines.join("\n\n")}`), { jobs, warning })
         },
       }),
 
@@ -2793,7 +2902,7 @@ Commands:
           return okResult(format, lines.join("\n"), {
             plugin: packageInfo,
             opencode: { path: opencodePath, version: opencodeVersion },
-            platform: platform(),
+            platform: hostPlatform(),
           })
         },
       }),
@@ -3126,26 +3235,24 @@ Commands:
           const stoppedRuns = await stopJobRuns(job)
           deleteJobFile(job)
 
-          // Best-effort: remove legacy job file if present.
+          // A legacy definition of the same slug lives in the config folder,
+          // which the scheduler does not write to.
           const legacyPath = join(LEGACY_JOBS_DIR, `${job.slug}.json`)
-          if (existsSync(legacyPath)) {
-            try {
-              unlinkSync(legacyPath)
-            } catch {}
-          }
+          const legacyLeft = existsSync(legacyPath) ? legacyPath : undefined
 
           const archived = archiveJobHistory(job)
 
           const lines = [`Deleted job "${job.name}"`]
           if (stoppedRuns.length > 0) lines.push(`Stopped: ${stoppedRuns.join(", ")}`)
           if (archived.length > 0) lines.push(`Archived history:\n${archived.map((path) => `- ${path}`).join("\n")}`)
-          return okResult(format, lines.join("\n"), { job, stoppedRuns, archived })
+          if (legacyLeft) lines.push(`Legacy definition left in place (remove it by hand): ${legacyLeft}`)
+          return okResult(format, lines.join("\n"), { job, stoppedRuns, archived, legacyLeft })
         },
       }),
 
       cleanup_global: tool({
         description:
-          "Clean up scheduler artifacts globally across all scopes. Removes job definitions everywhere; optionally remove logs and run history.",
+          "Clean up scheduler artifacts globally across all scopes. Removes job definitions everywhere (legacy definitions in the OpenCode config folder are listed, not removed); optionally remove logs and run history.",
         args: {
           includeHistory: tool.schema
             .boolean()
@@ -3170,6 +3277,7 @@ Commands:
             dryRun: execution.dryRun,
             includeHistory: execution.includeHistory,
             removed: execution.removed,
+            leftInPlace: execution.leftInPlace,
             errors: execution.errors,
             scopeIds: plan.scopeIds,
             jobsConsidered: plan.jobsToUninstall.length,
@@ -3324,10 +3432,28 @@ Commands:
       }),
 }
 
+// Until the state migration allows it, a tool returns the migration's error
+// instead of touching storage.
+for (const [name, definition] of Object.entries(TOOLS)) {
+  const execute = definition.execute.bind(definition) as (args: unknown, context: unknown) => Promise<string>
+  definition.execute = (async (args: unknown, context: unknown) => {
+    const blocked = stateGateMessage(name)
+    if (blocked) return errorResult(normalizeFormat((args as { format?: string } | undefined)?.format), blocked)
+    return execute(args, context)
+  }) as typeof definition.execute
+}
+
+// Plugin start, in both entry points: the state migration first, before
+// anything else touches storage.
+function startPlugin(): void {
+  runStateMigration()
+  refreshSupervisorScript()
+}
+
 // OpenCode 1: returns the tool map.
 const SchedulerPlugin: Plugin = async () => {
   HOST_GENERATION = 1
-  refreshSupervisorScript()
+  startPlugin()
   return { tool: TOOLS }
 }
 
@@ -3336,7 +3462,8 @@ const SchedulerPlugin: Plugin = async () => {
 // identical args on both hosts.
 async function setupV2(ctx: PluginV2Context): Promise<() => Promise<void>> {
   HOST_GENERATION = 2
-  refreshSupervisorScript()
+  startPlugin()
+  // OpenCode 2's `--` rewrite, on the migrated state.
   migrateStoredInvocations()
   const definitions = Object.entries(TOOLS).map(([name, definition]) => {
     const schema = tool.schema.object(definition.args)
@@ -3367,14 +3494,37 @@ async function setupV2(ctx: PluginV2Context): Promise<() => Promise<void>> {
 // and `changed` fires when a job file or run lock in its scopes changes,
 // including runs the OS scheduler starts outside OpenCode.
 async function startJobFeed(ctx: PluginV2Context): Promise<() => Promise<void>> {
-  const scopeIds = uniqueStrings(
+  const locationScopes = uniqueStrings(
     [ctx.location.directory, ctx.location.project.directory].map((dir) => deriveScopeId(normalizeWorkdirPath(dir)))
   )
+  // No scopes while the state may not be created: watching them would. The
+  // sidebar's periodic `list` starts them once the gate opens.
+  let scopeIds: string[] = []
+  const watchers: FSWatcher[] = []
+  const startScopes = () => {
+    if (scopeIds.length > 0 || stateBlocked()) return
+    scopeIds = locationScopes
+    for (const scopeId of scopeIds) {
+      ensureScopeStorage(scopeId)
+      for (const dir of [scopeJobsDir(scopeId), scopeLocksDir(scopeId)]) {
+        try {
+          const watcher = watch(dir, () => notify(scopeId))
+          watcher.on("error", () => watcher.close())
+          watchers.push(watcher)
+        } catch (error) {
+          console.error(`[opencode-scheduler] cannot watch ${dir}:`, error)
+        }
+      }
+    }
+  }
 
   let registration: Awaited<ReturnType<typeof ctx.rpc.register<typeof SchedulerRpc>>>
   try {
     registration = await ctx.rpc.register(SchedulerRpc, {
-      list: async () => ({ scopeIds, jobs: listJobSummaries(scopeIds) }),
+      list: async () => {
+        startScopes()
+        return { scopeIds, jobs: listJobSummaries(scopeIds) }
+      },
     })
   } catch (error) {
     console.error("[opencode-scheduler] sidebar RPC unavailable:", error)
@@ -3393,19 +3543,7 @@ async function startJobFeed(ctx: PluginV2Context): Promise<() => Promise<void>> 
     )
   }
 
-  const watchers: FSWatcher[] = []
-  for (const scopeId of scopeIds) {
-    ensureScopeStorage(scopeId)
-    for (const dir of [scopeJobsDir(scopeId), scopeLocksDir(scopeId)]) {
-      try {
-        const watcher = watch(dir, () => notify(scopeId))
-        watcher.on("error", () => watcher.close())
-        watchers.push(watcher)
-      } catch (error) {
-        console.error(`[opencode-scheduler] cannot watch ${dir}:`, error)
-      }
-    }
-  }
+  startScopes()
 
   return async () => {
     for (const watcher of watchers) watcher.close()

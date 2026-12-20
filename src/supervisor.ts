@@ -1,16 +1,19 @@
-// Runs one scheduled job: `perl supervisor.pl <job.json>`. The OS scheduler
-// (launchd, systemd, cron) starts it; it holds a pid lock while the run is in
-// progress and records the result in the job file and run history.
+// Runs one scheduled job: `perl <root>/supervisor.pl <job.json>`. The OS
+// scheduler (launchd, systemd, cron) starts it; it holds a pid lock while the
+// run is in progress and records the result in the job file and run history.
+// Its state root is the folder it lives in, so a timer and the plugin always
+// agree on it.
 export const SUPERVISOR_SCRIPT = `#!/usr/bin/perl
 use strict;
 use warnings;
 use JSON::PP;
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
+use File::Spec;
 use POSIX qw(setsid strftime WNOHANG);
 use Time::HiRes qw(time);
 
-# opencode-scheduler supervisor v2
+# opencode-scheduler supervisor v3
 
 sub iso_now {
   my @t = localtime(time());
@@ -86,11 +89,11 @@ sub update_job_state {
 my $home = $ENV{HOME} || "";
 if (!$home) { die "HOME is not set\\n"; }
 
-my $config_root = "$home/.config/opencode";
-my $scheduler_root = "$config_root/scheduler/scopes/$scope_id";
-my $locks_dir = "$scheduler_root/locks";
-my $runs_dir = "$scheduler_root/runs";
-my $logs_dir = "$config_root/logs/scheduler/$scope_id";
+my $state_root = dirname(File::Spec->rel2abs($0));
+my $scope_root = "$state_root/scopes/$scope_id";
+my $locks_dir = "$scope_root/locks";
+my $runs_dir = "$scope_root/runs";
+my $logs_dir = "$state_root/logs/$scope_id";
 
 make_path($locks_dir);
 make_path($runs_dir);
