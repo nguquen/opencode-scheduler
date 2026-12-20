@@ -3,13 +3,14 @@
 // timers (systemd, cron, launchd) that name the new supervisor and the job
 // under it, including a root with a space, an & and a %.
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, readFileSync } from "fs"
-import { join } from "path"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs"
+import { dirname, join } from "path"
 import { resolveStateRoot } from "../src/state-dir"
 import { plistProgramArguments } from "./fixtures/backends"
 import {
   backends,
   cleanupHomes,
+  jobRecord,
   makeHome,
   newJobPath,
   newLogPath,
@@ -42,6 +43,49 @@ describe("resolveStateRoot", () => {
     expect(result.root).toBe(join("/var/lib/xdg state", "opencode-scheduler"))
     expect(result.xdgStateHome).toBe("/var/lib/xdg state")
     expect(result.warning).toBeUndefined()
+  })
+
+  test("a control character in XDG_STATE_HOME falls back with a warning", () => {
+    // A newline would end a unit or crontab line early; a tab and DEL are no
+    // better. None of them may reach an installed timer.
+    for (const xdg of ["/tmp/a\nExecStartPre=/bin/false", "/tmp/a\tb", "/tmp/a\x7fb"]) {
+      const result = resolveStateRoot({ XDG_STATE_HOME: xdg }, home)
+      expect(result.root).toBe(fallback)
+      expect(result.xdgStateHome).toBeUndefined()
+      expect(result.warning).toBeDefined()
+      expect(result.warning!.startsWith("[opencode-scheduler]")).toBe(true)
+    }
+  })
+
+  test("an XDG_STATE_HOME that links into the config folder falls back with a warning", () => {
+    // Containment is checked with the existing prefix resolved through the
+    // symbolic links, so a link into the config folder cannot smuggle the
+    // state root in under a path that does not look like it.
+    mkdirSync("/tmp/opencode", { recursive: true })
+    const dir = mkdtempSync("/tmp/opencode/state-root-link-")
+    try {
+      const config = join(dir, ".config", "opencode")
+      mkdirSync(join(config, "state"), { recursive: true })
+      // A link straight into a folder inside the config folder.
+      symlinkSync(join(config, "state"), join(dir, "xdg"))
+      const linked = resolveStateRoot({ XDG_STATE_HOME: join(dir, "xdg") }, dir)
+      expect(linked.root).toBe(join(dir, ".local", "state", "opencode-scheduler"))
+      expect(linked.xdgStateHome).toBeUndefined()
+      expect(linked.warning).toBeDefined()
+      expect(linked.warning!.startsWith("[opencode-scheduler]")).toBe(true)
+
+      // A link to the config folder's parent, with a path through folders that
+      // do not exist yet: the existing prefix still resolves into the config
+      // folder.
+      symlinkSync(config, join(dir, "cfg"))
+      const through = resolveStateRoot({ XDG_STATE_HOME: join(dir, "cfg", "deeper", "not-yet-created") }, dir)
+      expect(through.root).toBe(join(dir, ".local", "state", "opencode-scheduler"))
+      expect(through.xdgStateHome).toBeUndefined()
+      expect(through.warning).toBeDefined()
+      expect(through.warning!.startsWith("[opencode-scheduler]")).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("XDG_STATE_HOME inside the config folder warns and falls back", () => {
@@ -84,6 +128,8 @@ describe("schedule_job names the default state root", () => {
 
     expect(existsSync(newJobPath(home, "nightly"))).toBe(true)
     expect(existsSync(join(home.root, "supervisor.pl"))).toBe(true)
+    // The scheduler created the root: private, as the XDG spec says.
+    expect(statSync(home.root).mode & 0o777).toBe(0o700)
 
     const calls = backends(home).calls
     expect(calls).toContainEqual(["systemctl", "--user", "daemon-reload"])
@@ -245,5 +291,43 @@ describe("timers escape a state root with a space, an & and a %", () => {
     expect(existsSync(job)).toBe(true)
     expect(existsSync(supervisor)).toBe(true)
     expect(backends(home).calls).toContainEqual(["launchctl", "load", path])
+  }, 20_000)
+})
+
+describe("the sidebar RPC list", () => {
+  test("the sidebar starts its scopes once the migration lock is released", async () => {
+    // No old state, so the only thing that can hold the gate is the migration
+    // lock: a live pid in <root>.migrate.lock. The new-layout job is seeded
+    // before the start, so there is something to list once the gate opens;
+    // creating it creates the root, which is fine here.
+    const home = makeHome({ crontabAvailable: false })
+    const sleep = Bun.spawn(["sleep", "30"])
+    try {
+      const lock = `${home.root}.migrate.lock`
+      mkdirSync(join(home.dir, ".local", "state"), { recursive: true })
+      writeFileSync(lock, `${sleep.pid}\n`)
+      const job = newJobPath(home, "cycle")
+      mkdirSync(dirname(job), { recursive: true })
+      writeFileSync(job, JSON.stringify(jobRecord(home, "cycle")))
+
+      const result = await startPlugin(home, {
+        calls: [["rpc:list", {}], ["rm", { path: lock }], ["rpc:list", {}]],
+      })
+      expect(result.code).toBe(0)
+
+      // While the lock is held, the feed has no scopes and lists nothing.
+      const blocked = JSON.parse(result.outputs[0]) as { scopeIds: string[] }
+      expect(blocked.scopeIds).toEqual([])
+
+      // The next call re-checks: the gate is open, so the location's scopes
+      // start and come back with their jobs.
+      const opened = JSON.parse(result.outputs[2]) as { scopeIds: string[]; jobs: { slug: string; name: string }[] }
+      expect(opened.scopeIds).toContain(home.scopeId)
+      expect(opened.jobs.map((listed) => listed.slug)).toContain("cycle")
+      expect(opened.jobs.map((listed) => listed.name)).toContain("cycle")
+    } finally {
+      sleep.kill()
+      await sleep.exited
+    }
   }, 20_000)
 })

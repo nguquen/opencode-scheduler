@@ -75,16 +75,19 @@ describe("read-only config folder", () => {
     seedOldJob(home, "cycle", { log: "previous log\n" })
     seedOldSystemdUnit(home, "cycle")
     expect(Bun.spawnSync(["chmod", "-R", "a-w", home.config]).exitCode).toBe(0)
+    const before = snapshot(home.config)
 
     const first = await startPlugin(home)
     expect(first.code).toBe(0)
     expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+    // The migration only reads the config folder: not one byte changed.
+    expect(snapshot(home.config)).toEqual(before)
 
     const runs = newRunsPath(home, "cycle")
     expect(readFileSync(runs, "utf-8").trim().split("\n")).toHaveLength(1)
 
     const proc = Bun.spawnSync(["perl", join(home.root, "supervisor.pl"), newJobPath(home, "cycle")], {
-      env: { ...process.env, HOME: home.dir },
+      env: { ...process.env, HOME: home.dir, XDG_STATE_HOME: "" },
     })
     expect(proc.exitCode).toBe(0)
 
@@ -98,6 +101,8 @@ describe("read-only config folder", () => {
     expect(log).toContain("previous log")
     expect(log).toContain("=== Scheduled run")
     expect(log).toContain("status=success")
+    // The run wrote under the root only.
+    expect(snapshot(home.config)).toEqual(before)
   }, 20_000)
 })
 

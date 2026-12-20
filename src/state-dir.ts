@@ -6,6 +6,7 @@
 // the migration copies (never moves or edits) the old state, then retargets
 // the installed timers that still run the old supervisor, in place.
 import {
+  type Dirent,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -14,12 +15,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
   statSync,
-  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "fs"
@@ -27,9 +27,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "pat
 import { commandRunner } from "./host"
 
 const LOG = "[opencode-scheduler]"
-const TAKEOVER_STALE_MS = 60_000
-const CRON_BEGIN = "# BEGIN opencode-scheduler "
-const CRON_END = "# END opencode-scheduler "
+export const CRON_BEGIN = "# BEGIN opencode-scheduler "
+export const CRON_END = "# END opencode-scheduler "
+// Nested takeovers of claims left by dead processes, at most.
+const TAKEOVER_DEPTH = 8
 
 export function opencodeConfigDir(home: string): string {
   return join(home, ".config", "opencode")
@@ -48,14 +49,35 @@ function isInside(child: string, parent: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
+// The path with its longest existing prefix resolved through symbolic links.
+function resolveExisting(path: string): string {
+  let existing = resolve(path)
+  const rest: string[] = []
+  while (!existsSync(existing)) {
+    const parent = dirname(existing)
+    if (parent === existing) return resolve(path)
+    rest.unshift(basename(existing))
+    existing = parent
+  }
+  try {
+    return join(realpathSync(existing), ...rest)
+  } catch {
+    return resolve(path)
+  }
+}
+
 export function resolveStateRoot(env: NodeJS.ProcessEnv, home: string): StateRoot {
   const fallback = join(home, ".local", "state", "opencode-scheduler")
   const xdg = env.XDG_STATE_HOME
   // The XDG spec: a relative path is invalid and is ignored.
   if (!xdg || !isAbsolute(xdg)) return { root: fallback }
+  // A control character would end a unit or crontab line early.
+  if (/[\0-\x1f\x7f]/.test(xdg)) {
+    return { root: fallback, warning: `${LOG} XDG_STATE_HOME holds a control character; using ${fallback}` }
+  }
   const root = join(resolve(xdg), "opencode-scheduler")
   const config = opencodeConfigDir(home)
-  if (isInside(root, config)) {
+  if (isInside(root, config) || isInside(resolveExisting(root), resolveExisting(config))) {
     return {
       root: fallback,
       warning: `${LOG} XDG_STATE_HOME (${xdg}) lies inside ${config}, which the scheduler does not write to; using ${fallback}`,
@@ -72,7 +94,6 @@ export interface MigrationPaths {
   oldLogs: string
   oldSupervisor: string
   lock: string
-  takeover: string
   marker: string
   pending: string
 }
@@ -89,13 +110,12 @@ export function migrationPaths(home: string, root: string): MigrationPaths {
     oldLogs: join(config, "logs", "scheduler"),
     oldSupervisor: join(oldScheduler, "supervisor.pl"),
     lock,
-    takeover: `${lock}.takeover`,
     marker: join(root, "migrated.json"),
     pending: join(root, "migration-pending.json"),
   }
 }
 
-function isPidAlive(pid: unknown): boolean {
+export function isPidAlive(pid: unknown): boolean {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
@@ -141,9 +161,7 @@ export type StateGate =
 
 function lockHolder(path: string): number | undefined {
   const raw = readText(path)
-  if (raw === undefined) return undefined
-  const pid = Number.parseInt(raw.trim(), 10)
-  return Number.isInteger(pid) && pid > 0 ? pid : undefined
+  return raw === undefined ? undefined : pidOf(raw)
 }
 
 export function stateGate(paths: MigrationPaths, ownPid = process.pid): StateGate {
@@ -179,41 +197,51 @@ function createExclusive(path: string, content: string): boolean {
   }
 }
 
-// Removes a lock left by a dead process, serialized through the takeover file
-// so two processes that both saw the same dead pid cannot remove each other's
-// new lock.
-function takeOverLock(paths: MigrationPaths, seen: string, own: string): boolean {
-  if (!createExclusive(paths.takeover, own)) {
-    let stale = false
-    try {
-      stale = Date.now() - statSync(paths.takeover).mtimeMs > TAKEOVER_STALE_MS
-    } catch {}
-    if (!stale) return false
-    rmSync(paths.takeover, { force: true })
-    if (!createExclusive(paths.takeover, own)) return false
+function pidOf(content: string): number | undefined {
+  const pid = Number.parseInt(content.trim(), 10)
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined
+}
+
+// Replaces `path`, which held `seen` (no live pid), with `own`. Only the
+// process that creates the claim `<path>.takeover-<dead pid>` may replace it,
+// and it re-reads `path` under that claim, so two processes that both saw the
+// same dead pid cannot both take it. Nothing is removed that another process
+// may own: `path` is replaced by a rename, and a claim is removed only by the
+// process it names. A claim left by a dead process is taken over the same
+// way, one level down.
+function replaceDead(path: string, seen: string, own: string, depth = 0): boolean {
+  if (depth > TAKEOVER_DEPTH) return false
+  const claim = `${path}.takeover-${pidOf(seen) ?? 0}`
+  if (!createExclusive(claim, own)) {
+    const claimSeen = readText(claim)
+    if (claimSeen === undefined || isPidAlive(pidOf(claimSeen))) return false
+    if (!replaceDead(claim, claimSeen, own, depth + 1)) return false
   }
   try {
-    const current = readText(paths.lock)
-    if (current !== undefined) {
-      if (current !== seen) return false
-      rmSync(paths.lock, { force: true })
-    }
-    return createExclusive(paths.lock, own)
+    if (readText(path) !== seen) return false
+    writeAtomic(path, own)
+    return true
   } finally {
-    rmSync(paths.takeover, { force: true })
+    if (readText(claim) === own) rmSync(claim, { force: true })
   }
 }
 
-export function acquireMigrationLock(paths: MigrationPaths, pid = process.pid): boolean {
-  mkdirSync(dirname(paths.lock), { recursive: true })
+export interface LockHooks {
+  // Called once the lock is found held by a dead pid, before taking it over.
+  beforeTakeover?: () => void
+}
+
+export function acquireMigrationLock(paths: MigrationPaths, pid = process.pid, hooks: LockHooks = {}): boolean {
+  mkdirSync(dirname(paths.lock), { recursive: true, mode: 0o700 })
   const own = `${pid}\n`
   if (createExclusive(paths.lock, own)) return true
   const seen = readText(paths.lock)
   if (seen === undefined) return createExclusive(paths.lock, own)
-  const holder = lockHolder(paths.lock)
+  const holder = pidOf(seen)
   if (holder === pid) return true
-  if (holder !== undefined && isPidAlive(holder)) return false
-  return takeOverLock(paths, seen, own)
+  if (isPidAlive(holder)) return false
+  hooks.beforeTakeover?.()
+  return replaceDead(paths.lock, seen, own)
 }
 
 export function releaseMigrationLock(paths: MigrationPaths, pid = process.pid): void {
@@ -224,19 +252,27 @@ export function releaseMigrationLock(paths: MigrationPaths, pid = process.pid): 
 
 // Copies keeping modes and timestamps, plus owner write (u+w on files, u+wx on
 // folders): the old state may sit in a read-only tree, and the new state must
-// take job saves, locks, run records and log appends.
-function copyTree(src: string, dest: string, skip?: (rel: string) => boolean, rel = ""): void {
-  const st = lstatSync(src)
+// take job saves, locks, run records and log appends. A symbolic link is
+// copied as what it points to, so no write to the new state can follow it back
+// into the config folder; a dangling one is left out.
+function copyTree(src: string, dest: string, skip?: (rel: string) => boolean, rel = "", parents: string[] = []): void {
+  let st = lstatSync(src)
   if (st.isSymbolicLink()) {
-    symlinkSync(readlinkSync(src), dest)
-    return
+    try {
+      st = statSync(src)
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return
+      throw error
+    }
   }
   if (st.isDirectory()) {
+    const real = realpathSync(src)
+    if (parents.includes(real)) throw new Error(`${src} links back to a folder it is in`)
     mkdirSync(dest)
     for (const name of readdirSync(src)) {
       const childRel = rel ? `${rel}/${name}` : name
       if (skip?.(childRel)) continue
-      copyTree(join(src, name), join(dest, name), skip, childRel)
+      copyTree(join(src, name), join(dest, name), skip, childRel, [...parents, real])
     }
     chmodSync(dest, (st.mode & 0o7777) | 0o300)
     utimesSync(dest, st.atime, st.mtime)
@@ -280,7 +316,8 @@ interface PendingFile {
 // Locks are not copied: a run of the old supervisor is not live here (the
 // migration waits for none to be in progress).
 function copyOldState(paths: MigrationPaths, version: string, supervisorScript: string): void {
-  mkdirSync(dirname(paths.root), { recursive: true })
+  // Private, as the XDG spec says for a base directory it creates.
+  mkdirSync(dirname(paths.root), { recursive: true, mode: 0o700 })
   // Copies left by a process that died mid-copy.
   const prefix = `${basename(paths.root)}.tmp-`
   for (const name of readdirSync(dirname(paths.root))) {
@@ -292,7 +329,7 @@ function copyOldState(paths: MigrationPaths, version: string, supervisorScript: 
   }
   const tmp = `${paths.root}.tmp-${process.pid}`
   rmSync(tmp, { recursive: true, force: true })
-  mkdirSync(tmp)
+  mkdirSync(tmp, { mode: 0o700 })
   try {
     copyTree(paths.oldScopes, join(tmp, "scopes"), (rel) => /^[^/]+\/locks$/.test(rel))
     if (existsSync(paths.oldLogs)) copyTree(paths.oldLogs, join(tmp, "logs"))
@@ -363,15 +400,20 @@ function launchAgentsDir(home: string): string {
   return join(home, "Library", "LaunchAgents")
 }
 
+// Unlike the scheduler's own listing, a folder that cannot be read throws: a
+// timer the migration cannot see must keep it from finishing.
 function listFiles(dir: string, prefix: string, suffix: string): string[] {
+  let entries: Dirent[]
   try {
-    return readdirSync(dir)
-      .filter((name) => name.startsWith(prefix) && name.endsWith(suffix))
-      .sort()
-      .map((name) => join(dir, name))
-  } catch {
-    return []
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return []
+    throw error
   }
+  return entries
+    .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.startsWith(prefix) && entry.name.endsWith(suffix))
+    .map((entry) => join(dir, entry.name))
+    .sort()
 }
 
 function plistArgs(content: string): string[] {
@@ -398,12 +440,15 @@ function timerFor(paths: MigrationPaths, timer: Omit<OldTimer, "scopeId" | "slug
   return { ...timer, ...oldJobOf(paths, timer.jobPath) }
 }
 
-function readCrontab(): string {
+// The user's crontab as `crontab -l` prints it; "" when there is none.
+export function readCrontab(): string {
   try {
     return commandRunner().run("crontab", ["-l"])
   } catch (error) {
-    const status = (error as { status?: number }).status
-    const stderr = String((error as { stderr?: unknown }).stderr ?? "")
+    const status = typeof error === "object" && error !== null ? (error as { status?: number }).status : undefined
+    const stderrValue =
+      typeof error === "object" && error !== null ? (error as { stderr?: string | Buffer }).stderr : undefined
+    const stderr = Buffer.isBuffer(stderrValue) ? stderrValue.toString("utf-8") : (stderrValue ?? "")
     if (status === 1 && (!stderr.trim() || /no crontab/i.test(stderr))) return ""
     throw error
   }
@@ -412,6 +457,9 @@ function readCrontab(): string {
 interface CronLine {
   index: number
   blockId: string
+  // The `#` (and the blanks around it) of a line the user commented out:
+  // kept on the retargeted line, so a disabled job stays disabled.
+  comment: string
   timer: OldTimer
 }
 
@@ -432,7 +480,8 @@ function oldCronLines(paths: MigrationPaths, lines: string[]): CronLine[] {
     const args = quotedStrings(line, unescapeShell)
     const at = args.indexOf(paths.oldSupervisor)
     if (at < 0) continue
-    found.push({ index, blockId, timer: timerFor(paths, { backend: "cron", id: blockId, jobPath: args[at + 1] ?? "" }) })
+    const comment = line.match(/^\s*#\s*/)?.[0] ?? ""
+    found.push({ index, blockId, comment, timer: timerFor(paths, { backend: "cron", id: blockId, jobPath: args[at + 1] ?? "" }) })
   }
   return found
 }
@@ -447,7 +496,7 @@ export function findOldTimers(
   const timers: OldTimer[] = []
   if (platform === "linux") {
     for (const file of listFiles(systemdUserDir(paths.home), "opencode-job-", ".service")) {
-      const content = readText(file) ?? ""
+      const content = readFileSync(file, "utf-8")
       const execStart = content.split(/\r?\n/).find((line) => line.startsWith("ExecStart="))
       if (!execStart) continue
       const args = quotedStrings(execStart, unescapeSystemd)
@@ -457,7 +506,7 @@ export function findOldTimers(
   }
   if (platform === "darwin") {
     for (const file of listFiles(launchAgentsDir(paths.home), "com.opencode.job.", ".plist")) {
-      const content = readText(file) ?? ""
+      const content = readFileSync(file, "utf-8")
       const args = plistArgs(content)
       if (args[1] !== paths.oldSupervisor) continue
       timers.push(timerFor(paths, { backend: "launchd", id: file, label: plistLabel(content), jobPath: args[2] ?? "" }))
@@ -474,13 +523,43 @@ function newJobPath(paths: MigrationPaths, scopeId: string, slug: string): strin
   return join(paths.root, "scopes", scopeId, "jobs", `${slug}.json`)
 }
 
+const PATH_PART = /^(?!\.\.?$)[^/\\]+$/
+
+// An entry names only a file the migration itself would touch: its paths come
+// from a file in the state root, not from the scheduler.
+function validEntry(paths: MigrationPaths, entry: PendingEntry): boolean {
+  if (typeof entry !== "object" || entry === null || typeof entry.previous !== "string") return false
+  if (!PATH_PART.test(String(entry.scopeId)) || !PATH_PART.test(String(entry.slug)) || typeof entry.id !== "string") return false
+  const name = basename(entry.id)
+  switch (entry.backend) {
+    case "systemd":
+      return dirname(entry.id) === systemdUserDir(paths.home) && name.startsWith("opencode-job-") && name.endsWith(".service")
+    case "launchd":
+      return (
+        dirname(entry.id) === launchAgentsDir(paths.home) &&
+        name.startsWith("com.opencode.job.") &&
+        name.endsWith(".plist") &&
+        entry.label === name.slice(0, -".plist".length)
+      )
+    case "cron":
+      return true
+    default:
+      return false
+  }
+}
+
 function readPending(paths: MigrationPaths): PendingFile {
   const parsed = JSON.parse(readFileSync(paths.pending, "utf-8")) as Partial<PendingFile>
+  const entries = Array.isArray(parsed.entries) ? parsed.entries : []
+  const valid = entries.filter((entry) => validEntry(paths, entry))
+  if (valid.length < entries.length) {
+    console.warn(`${LOG} ${paths.pending} holds ${entries.length - valid.length} entr(ies) that name no managed timer; ignored`)
+  }
   return {
     from: parsed.from ?? paths.oldScheduler,
     version: parsed.version ?? "unknown",
     createdAt: parsed.createdAt ?? new Date().toISOString(),
-    entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+    entries: valid,
   }
 }
 
@@ -496,10 +575,13 @@ export function countUnfinishedTimers(
     pending = readPending(paths).entries
   } catch {}
   const ids = new Set(pending.map((entry) => entry.id))
-  let old: OldTimer[] = []
+  let old: OldTimer[]
   try {
     old = findOldTimers(paths, platform, cronAvailable)
-  } catch {}
+  } catch {
+    // Timers that cannot be listed may still run the old supervisor.
+    return pending.length + 1
+  }
   const live = old.filter(
     (timer) => timer.scopeId && timer.slug && existsSync(newJobPath(paths, timer.scopeId, timer.slug)) && !ids.has(timer.id)
   )
@@ -584,14 +666,19 @@ class Retarget<J> {
   }
 
   run(): OldTimer[] {
-    const replay = [...this.entries]
-    // Cron blocks are rewritten in one crontab write; one still naming the
-    // old supervisor is found again by the scan below.
-    for (const entry of replay.filter((e) => e.backend === "cron")) this.remove(entry)
+    // Read once: the scan and the rewrite work on the same text.
+    let crontab: string | undefined
+    if (this.options.platform !== "win32" && this.options.cronAvailable()) {
+      try {
+        crontab = readCrontab()
+      } catch (error) {
+        console.error(`${LOG} cannot read the crontab; retried at the next start:`, message(error))
+      }
+    }
 
     let old: OldTimer[]
     try {
-      old = findOldTimers(this.paths, this.options.platform, this.options.cronAvailable)
+      old = findOldTimers(this.paths, this.options.platform, () => crontab !== undefined, crontab)
     } catch (error) {
       console.error(`${LOG} cannot list the timers to retarget; retried at the next start:`, message(error))
       old = []
@@ -611,35 +698,35 @@ class Retarget<J> {
     ])
     for (const entry of this.entries.filter((e) => e.backend === "launchd")) this.launchd(entry)
     for (const timer of targets.filter((t) => t.backend === "launchd" && !pendingIds.has(t.id))) this.launchd(timer)
-    this.cron()
+    if (crontab !== undefined) this.cron(crontab)
     return strays
   }
 
-  // systemd: rewrite the .service (the .timer holds no path), then
-  // daemon-reload. No enable, start or stamp removal, so a disabled timer
-  // stays disabled.
+  // systemd: copy the job again, rewrite the .service (the .timer holds no
+  // path), then one daemon-reload. No enable, start or stamp removal, so a
+  // disabled timer stays disabled. A job whose copy or rewrite fails gets its
+  // previous unit back, so the reload never activates it.
   private systemd(items: (PendingEntry | OldTimer)[]): void {
-    const written: PendingEntry[] = []
+    const ready: PendingEntry[] = []
     for (const item of items) {
+      let entry: PendingEntry | undefined
       try {
-        const entry =
+        entry =
           "previous" in item
             ? item
             : this.add({ backend: "systemd", id: item.id, scopeId: item.scopeId!, slug: item.slug!, previous: readFileSync(item.id, "utf-8") })
-        writeAtomic(entry.id, this.options.hooks.systemdService(this.job(entry)))
-        written.push(entry)
-      } catch (error) {
-        this.fail(item, error)
-      }
-    }
-    if (written.length === 0) return
-    const ready: PendingEntry[] = []
-    for (const entry of written) {
-      try {
         recopyJob(this.paths, entry.scopeId, entry.slug)
+        writeAtomic(entry.id, this.options.hooks.systemdService(this.job(entry)))
         ready.push(entry)
       } catch (error) {
-        this.fail(entry, error)
+        this.fail(item, error)
+        if (entry && readText(entry.id) !== entry.previous) {
+          try {
+            writeAtomic(entry.id, entry.previous)
+          } catch (restoreError) {
+            this.fail(entry, restoreError)
+          }
+        }
       }
     }
     if (ready.length === 0) return
@@ -702,8 +789,8 @@ class Retarget<J> {
         this.remove(entry)
         return
       }
-      writeAtomic(entry.id, content)
       recopyJob(this.paths, entry.scopeId, entry.slug)
+      writeAtomic(entry.id, content)
       if (loaded !== null) commandRunner().run("launchctl", ["unload", entry.id])
       try {
         commandRunner().run("launchctl", ["load", entry.id])
@@ -725,25 +812,20 @@ class Retarget<J> {
 
   // cron: replace only the matched command lines in the raw `crontab -l`
   // text and write it in one `crontab -` call, so every other byte stays.
-  private cron(): void {
-    if (this.options.platform === "win32" || !this.options.cronAvailable()) return
-    let text: string
-    try {
-      text = readCrontab()
-    } catch (error) {
-      console.error(`${LOG} cannot read the crontab; retried at the next start:`, message(error))
-      return
-    }
+  private cron(text: string): void {
+    // A pending block either was written (no longer in the text) or still
+    // names the old supervisor and is found again below.
+    for (const entry of this.entries.filter((e) => e.backend === "cron")) this.remove(entry)
     const lines = text.split("\n")
     const found = oldCronLines(this.paths, lines)
     const entries: PendingEntry[] = []
-    for (const { index, blockId, timer } of found) {
+    for (const { index, blockId, comment, timer } of found) {
       if (!timer.scopeId || !timer.slug || !existsSync(newJobPath(this.paths, timer.scopeId, timer.slug))) continue
       try {
         const replacement = this.options.hooks.cronEntry(this.job({ scopeId: timer.scopeId, slug: timer.slug }))
         const cr = lines[index].endsWith("\r") ? "\r" : ""
         entries.push({ backend: "cron", id: blockId, scopeId: timer.scopeId, slug: timer.slug, previous: lines[index] })
-        lines[index] = `${replacement}${cr}`
+        lines[index] = `${comment}${replacement}${cr}`
       } catch (error) {
         this.fail(timer, error)
       }

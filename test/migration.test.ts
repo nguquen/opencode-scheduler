@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "fs"
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "fs"
 import { dirname, join } from "path"
 import { plistProgramArguments } from "./fixtures/backends"
 import {
@@ -42,6 +55,21 @@ function deadPid(): number {
   throw new Error("no dead pid found")
 }
 
+// `count` pids no process holds. deadPid() restarts its scan for every call,
+// so it returns the same number twice; this keeps going down the list.
+function deadPids(count: number): number[] {
+  const pids: number[] = []
+  for (let pid = 999999; pid > 1 && pids.length < count; pid -= 1) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") pids.push(pid)
+    }
+  }
+  if (pids.length < count) throw new Error("not enough dead pids found")
+  return pids
+}
+
 // The state root's parent, where <root>.migrate.lock sits beside the root.
 function lockPath(home: Home): string {
   return `${home.root}.migrate.lock`
@@ -63,9 +91,10 @@ async function killSleep(proc: ReturnType<typeof spawnSleep>): Promise<void> {
   await proc.exited
 }
 
-// One lock-contender process: prints "won" or "lost".
-async function runContender(home: Home): Promise<string> {
-  const proc = Bun.spawn(["bun", LOCK_CONTENDER, home.dir, home.root], {
+// One lock-contender process: prints "won" or "lost". `barrier` is an empty
+// folder both contenders wait in before a takeover, so both see the dead lock.
+async function runContender(home: Home, barrier?: string): Promise<string> {
+  const proc = Bun.spawn(["bun", LOCK_CONTENDER, home.dir, home.root, ...(barrier ? [barrier] : [])], {
     cwd: home.workdir,
     stdout: "pipe",
     stderr: "pipe",
@@ -120,6 +149,50 @@ describe("state migration: copy", () => {
     expect(second.code).toBe(0)
     expect(backends(home).calls).toEqual([["systemctl", "--user", "daemon-reload"]])
     expect(snapshot(home.dir).filter((line) => !line.startsWith(home.backends))).toEqual(before)
+  }, 20_000)
+
+  test("a symbolic link in the old state is copied as what it points to, a dangling one is left out", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "cycle")
+    const target = join(home.config, "elsewhere.json")
+    writeFileSync(target, JSON.stringify(jobRecord(home, "linked")))
+    symlinkSync(target, oldJobPath(home, "linked"))
+    symlinkSync(join(home.dir, "nope.json"), oldJobPath(home, "gone"))
+
+    const result = await startPlugin(home)
+    expect(result.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+
+    // The link is copied as the file it names, not as a link.
+    const linked = newJobPath(home, "linked")
+    expect(lstatSync(linked).isSymbolicLink()).toBe(false)
+    expect(readFileSync(linked, "utf-8")).toBe(readFileSync(target, "utf-8"))
+
+    // The dangling link is left out entirely.
+    const gone = newJobPath(home, "gone")
+    expect(existsSync(gone)).toBe(false)
+    expect(() => lstatSync(gone)).toThrow()
+  }, 20_000)
+
+  test("the OpenCode 1 entry point migrates too", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "cycle")
+    const unit = seedOldSystemdUnit(home, "cycle")
+
+    const result = await startPlugin(home, { entry: "v1" })
+    expect(result.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+    expect(readFileSync(unit, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+  }, 20_000)
+
+  test("the migrated root is private", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "cycle")
+
+    const result = await startPlugin(home)
+    expect(result.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+    expect(statSync(home.root).mode & 0o777).toBe(0o700)
   }, 20_000)
 })
 
@@ -300,6 +373,35 @@ describe("state migration: timers", () => {
     expect(readFileSync(unit, "utf-8")).toContain(home.oldSupervisor)
     expect(backends(home).crontab).toBe(crontabText)
   }, 20_000)
+
+  test("a commented-out cron line is retargeted and stays commented", async () => {
+    const home = makeHome({ crontabAvailable: true })
+    seedOldJob(home, "b")
+    const block = oldCronBlock(home, "b").split("\n")
+    const index = block.findIndex((line) => line.includes(home.oldSupervisor))
+    expect(index).toBeGreaterThanOrEqual(0)
+    block[index] = `# ${block[index]}`
+    const crontabText = block.join("\n")
+    setBackends(home, (state) => {
+      state.crontab = crontabText
+    })
+
+    const result = await startPlugin(home)
+    expect(result.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+
+    const beforeLines = crontabText.split("\n")
+    const afterLines = (backends(home).crontab ?? "").split("\n")
+    expect(afterLines.length).toBe(beforeLines.length)
+    // The same line, still commented out, names the new supervisor and job.
+    expect(afterLines[index]).toMatch(/^# /)
+    expect(afterLines[index]).toContain(`"${join(home.root, "supervisor.pl")}"`)
+    expect(afterLines[index]).toContain(`"${newJobPath(home, "b")}"`)
+    // Every other line is byte-identical.
+    const beforeRest = beforeLines.filter((_, i) => i !== index)
+    const afterRest = afterLines.filter((_, i) => i !== index)
+    expect(afterRest).toEqual(beforeRest)
+  }, 20_000)
 })
 
 // A read-only or unreadable tree needs a non-root user; root writes anywhere.
@@ -361,7 +463,8 @@ describe("state migration: failures retry at the next start", () => {
     })
     const second = await startPlugin(home)
     expect(second.code).toBe(0)
-    expect(backends(home).calls).toContainEqual(["systemctl", "--user", "daemon-reload"])
+    // The reload of the first start (which failed) and the retry of this one.
+    expect(backends(home).calls.filter((call) => call[0] === "systemctl" && call[2] === "daemon-reload")).toHaveLength(2)
     expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
     expect(existsSync(join(home.root, "migration-pending.json"))).toBe(false)
   }, 30_000)
@@ -481,6 +584,111 @@ describe("state migration: failures retry at the next start", () => {
     // The gate refuses writes until the root is moved aside.
     expect(result.outputs[0]).toContain("has not finished")
   }, 20_000)
+
+  notRoot("a job whose copy fails at activation gets its previous unit back", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "a")
+    seedOldJob(home, "b")
+    const unitA = seedOldSystemdUnit(home, "a")
+    const unitB = seedOldSystemdUnit(home, "b")
+    const bBefore = readFileSync(unitB, "utf-8")
+    setBackends(home, (state) => {
+      state.fail = [{ match: "systemctl --user daemon-reload" }]
+    })
+
+    const first = await startPlugin(home)
+    expect(first.code).toBe(0)
+    // Both units are rewritten, but the reload failed: both entries are kept.
+    expect(readFileSync(unitA, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+    expect(readFileSync(unitB, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+    const pending = JSON.parse(readFileSync(join(home.root, "migration-pending.json"), "utf-8"))
+    expect(pending.entries).toHaveLength(2)
+
+    // b's job cannot be copied again at activation: its runs file is unreadable.
+    chmodSync(oldRunsPath(home, "b"), 0o000)
+    setBackends(home, (state) => {
+      state.fail = []
+    })
+    const second = await startPlugin(home)
+    expect(second.code).toBe(0)
+    // a went live; b is back on its previous unit until its copy succeeds.
+    expect(readFileSync(unitA, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+    expect(readFileSync(unitB, "utf-8")).toBe(bBefore)
+    const kept = JSON.parse(readFileSync(join(home.root, "migration-pending.json"), "utf-8"))
+    expect(kept.entries).toHaveLength(1)
+    expect(kept.entries[0].id).toBe(unitB)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(false)
+    // The failed reload of the first start plus the reload that took a live.
+    expect(backends(home).calls.filter((call) => call[0] === "systemctl" && call[2] === "daemon-reload")).toHaveLength(2)
+
+    chmodSync(oldRunsPath(home, "b"), 0o644)
+    const third = await startPlugin(home)
+    expect(third.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+    expect(readFileSync(unitB, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+  }, 30_000)
+})
+
+// A timer the migration cannot see keeps it from finishing: nothing is marked
+// done until every timer could be found.
+describe("state migration: discovery failures", () => {
+  test("a crontab that cannot be read keeps the migration unfinished", async () => {
+    const home = makeHome({ crontabAvailable: true })
+    seedOldJob(home, "a")
+    seedOldJob(home, "b")
+    const unit = seedOldSystemdUnit(home, "a")
+    const crontabText = mixedCrontab(home, "b")
+    setBackends(home, (state) => {
+      state.crontab = crontabText
+      state.fail = [{ match: "crontab -l" }]
+    })
+
+    const first = await startPlugin(home, {
+      calls: [
+        ["schedule_job", { name: "extra", schedule: "0 9 * * *", scopeRoot: home.workdir }],
+        ["list_jobs", { scopeRoot: home.workdir }],
+      ],
+    })
+    expect(first.code).toBe(0)
+    // The systemd unit is retargeted, but the cron block cannot be seen, so
+    // nothing is marked done.
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(false)
+    expect(first.outputs[0]).toContain("Jobs cannot be changed yet")
+    expect(first.outputs[1]).toContain("Note: the scheduler state migration")
+    expect(backends(home).crontab).toBe(crontabText)
+    expect(readFileSync(unit, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+
+    setBackends(home, (state) => {
+      state.fail = []
+    })
+    const second = await startPlugin(home)
+    expect(second.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+    const afterCrontab = backends(home).crontab ?? ""
+    expect(afterCrontab).toContain(`"${join(home.root, "supervisor.pl")}"`)
+    expect(afterCrontab).toContain(`"${newJobPath(home, "b")}"`)
+  }, 30_000)
+
+  notRoot("an unreadable systemd folder keeps the migration unfinished", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "cycle")
+    const unit = seedOldSystemdUnit(home, "cycle")
+    const systemdDir = join(home.dir, ".config", "systemd", "user")
+    chmodSync(systemdDir, 0o000)
+
+    const first = await startPlugin(home)
+    expect(first.code).toBe(0)
+    // The copy happened, but a timer folder that cannot be read keeps the
+    // migration from finishing.
+    expect(existsSync(join(home.root, "migration-pending.json"))).toBe(true)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(false)
+
+    chmodSync(systemdDir, 0o755)
+    const second = await startPlugin(home)
+    expect(second.code).toBe(0)
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
+    expect(readFileSync(unit, "utf-8")).toContain(join(home.root, "supervisor.pl"))
+  }, 30_000)
 })
 
 // A crash mid-retarget leaves the launchd label wherever it was; the next
@@ -658,9 +866,36 @@ describe("state migration: the lock and the gates", () => {
     seedOldJob(home, "cycle")
     for (let round = 0; round < 10; round += 1) {
       writeLock(home, deadPid())
-      const outputs = await Promise.all([runContender(home), runContender(home)])
+      // A fresh barrier per round: both contenders read the dead lock before
+      // either takes it over.
+      const barrier = join(home.dir, `barrier-${round}`)
+      mkdirSync(barrier)
+      const outputs = await Promise.all([runContender(home, barrier), runContender(home, barrier)])
       expect(outputs.filter((output) => output === "won")).toHaveLength(1)
       expect(outputs.filter((output) => output === "lost")).toHaveLength(1)
+    }
+  }, 30_000)
+
+  test("two contenders on a dead lock and a dead takeover claim: exactly one wins, ten times over", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "cycle")
+    for (let round = 0; round < 10; round += 1) {
+      // The lock names dead pid A and a claim left by dead pid B names dead
+      // pid B: the takeover goes one level down.
+      const [a, b] = deadPids(2)
+      writeLock(home, a)
+      const claim = `${lockPath(home)}.takeover-${a}`
+      writeFileSync(claim, `${b}\n`)
+      const barrier = join(home.dir, `barrier-${round}`)
+      mkdirSync(barrier)
+      const outputs = await Promise.all([runContender(home, barrier), runContender(home, barrier)])
+      expect(outputs.filter((output) => output === "won")).toHaveLength(1)
+      expect(outputs.filter((output) => output === "lost")).toHaveLength(1)
+      // The claim was taken over: it no longer holds the dead pid B, or it
+      // is gone.
+      if (existsSync(claim)) {
+        expect(readFileSync(claim, "utf-8")).not.toBe(`${b}\n`)
+      }
     }
   }, 30_000)
 
@@ -690,9 +925,13 @@ describe("state migration: the lock and the gates", () => {
     const sleep = spawnSleep(30)
     writeFileSync(join(home.oldScheduler, "scopes", home.scopeId, "locks", "cycle.json"), JSON.stringify({ pid: sleep.pid }))
 
-    const result = await startPlugin(home, { calls: [["list_jobs", { scopeRoot: home.workdir }]] })
+    const result = await startPlugin(home, {
+      calls: [["list_jobs", { scopeRoot: home.workdir }], ["get_version", {}]],
+    })
     expect(result.code).toBe(0)
+    // Every tool waits for the copy, get_version included.
     expect(result.outputs[0]).toContain("has not finished")
+    expect(result.outputs[1]).toContain("has not finished")
     expect(existsSync(home.root)).toBe(false)
 
     await killSleep(sleep)
@@ -738,5 +977,38 @@ describe("state migration: the lock and the gates", () => {
     expect(third.outputs[1]).toContain("State migration in progress")
 
     await killSleep(holder)
+  }, 30_000)
+
+  test("pending entries that name no managed timer are ignored", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    seedOldJob(home, "cycle")
+    seedOldSystemdUnit(home, "cycle")
+    setBackends(home, (state) => {
+      state.fail = [{ match: "systemctl --user daemon-reload" }]
+    })
+    const first = await startPlugin(home)
+    expect(first.code).toBe(0)
+
+    // Two entries that name no managed timer: one file outside the systemd
+    // folder, one whose scopeId is not a single path part.
+    const pendingPath = join(home.root, "migration-pending.json")
+    expect(existsSync(pendingPath)).toBe(true)
+    const pending = JSON.parse(readFileSync(pendingPath, "utf-8"))
+    pending.entries.push(
+      { backend: "systemd", id: join(home.dir, "evil.service"), scopeId: home.scopeId, slug: "cycle", previous: "x" },
+      { backend: "systemd", id: systemdUnitPath(home, "cycle"), scopeId: "..", slug: "cycle", previous: "x" }
+    )
+    writeFileSync(pendingPath, JSON.stringify(pending, null, 2))
+
+    setBackends(home, (state) => {
+      state.fail = []
+    })
+    const second = await startPlugin(home)
+    expect(second.code).toBe(0)
+    // Neither entry was acted on, both were warned about, the migration
+    // finished.
+    expect(existsSync(join(home.dir, "evil.service"))).toBe(false)
+    expect(second.stderr).toContain("name no managed timer")
+    expect(existsSync(join(home.root, "migrated.json"))).toBe(true)
   }, 30_000)
 })

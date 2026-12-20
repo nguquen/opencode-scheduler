@@ -47,7 +47,13 @@ function shellJob(command: string, extra: Record<string, unknown> = {}): Record<
 }
 
 function start(box: Sandbox) {
-  return Bun.spawn(["perl", box.script, box.jobPath], { env: { ...process.env, HOME: box.home }, stdout: "ignore", stderr: "pipe" })
+  // The host's XDG_STATE_HOME must not leak in: the supervisor takes its root
+  // from its own folder, and an inherited value would only confuse the run.
+  return Bun.spawn(["perl", box.script, box.jobPath], {
+    env: { ...process.env, HOME: box.home, XDG_STATE_HOME: "" },
+    stdout: "ignore",
+    stderr: "pipe",
+  })
 }
 
 async function waitFor<T>(read: () => T | undefined, timeoutMs = 5_000): Promise<T> {

@@ -229,6 +229,8 @@ export async function startPlugin(
       env: {
         ...process.env,
         HOME: home.dir,
+        // A test must never reach the host's systemd timer stamps.
+        XDG_DATA_HOME: join(home.dir, ".local/share"),
         XDG_STATE_HOME: "",
         OPENCODE_SCHEDULER_OPENCODE_PATH: "/bin/true",
         ...env,

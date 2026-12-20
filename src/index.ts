@@ -18,7 +18,7 @@ import type { Plugin as PluginV2 } from "@opencode/plugin"
 
 type PluginV2Context = PluginV2.Context
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, unlinkSync, type FSWatcher } from "fs"
-import { basename, dirname, join, resolve as resolvePath } from "path"
+import { basename, dirname, join, resolve as resolvePath, sep } from "path"
 import { homedir } from "os"
 import { execFileSync, execSync, spawn, type ChildProcess } from "child_process"
 import { fileURLToPath } from "url"
@@ -35,9 +35,13 @@ import { SUPERVISOR_SCRIPT } from "./supervisor"
 import { commandRunner, hostPlatform } from "./host"
 import {
   countUnfinishedTimers,
+  CRON_BEGIN,
+  CRON_END,
+  isPidAlive,
   migrateState,
   migrationPaths,
   opencodeConfigDir,
+  readCrontab,
   resolveStateRoot,
   stateGate,
 } from "./state-dir"
@@ -85,12 +89,13 @@ const SYSTEMD_USER_DIR = join(homedir(), ".config", "systemd", "user")
 const WINDOWS_TASK_ROOT = "\\OpenCode"
 const WINDOWS_TASK_PREFIX = "opencode-job"
 
-// cron backend
-const CRON_MANAGED_PREFIX = "opencode-scheduler"
 
 // Ensure directory exists
 function ensureDir(dir: string) {
   if (!existsSync(dir)) {
+    // The state root holds prompts and model output: private, as the XDG spec
+    // says for a base directory it creates.
+    if ((dir === STATE_ROOT || dir.startsWith(`${STATE_ROOT}${sep}`)) && !existsSync(STATE_ROOT)) mkdirSync(STATE_ROOT, { recursive: true, mode: 0o700 })
     mkdirSync(dir, { recursive: true })
   }
 }
@@ -258,16 +263,6 @@ function unfinishedTimerCount(): number {
   return countUnfinishedTimers(MIGRATION, hostPlatform(), isCronAvailable)
 }
 
-const STORAGE_TOOLS = new Set([
-  "schedule_job",
-  "list_jobs",
-  "get_job",
-  "update_job",
-  "delete_job",
-  "cleanup_global",
-  "run_job",
-  "job_logs",
-])
 const MUTATING_TOOLS = new Set(["schedule_job", "update_job", "delete_job", "run_job", "cleanup_global"])
 
 function unfinishedMessage(count: number): string {
@@ -275,8 +270,8 @@ function unfinishedMessage(count: number): string {
 }
 
 // The error a tool returns instead of running, or undefined when it may run.
+// Every tool waits for the copy; only mutations wait for the timers.
 function stateGateMessage(name: string): string | undefined {
-  if (!STORAGE_TOOLS.has(name)) return undefined
   const gate = stateGate(MIGRATION)
   switch (gate.kind) {
     case "in-progress":
@@ -923,7 +918,6 @@ function createLaunchdPlist(job: Job): string {
 
   // Use workdir if specified, otherwise default to home directory
   const workdir = job.workdir || homedir()
-  const enhancedPath = getEnhancedPath()
   const environmentXml = timerEnvironment()
     .map(([key, value]) => `    <key>${key}</key>\n    <string>${escapePlistString(value)}</string>`)
     .join("\n")
@@ -1208,31 +1202,15 @@ function cronLegacyBlockId(job: Job): string {
 }
 
 function cronBlockStart(id: string): string {
-  return `# BEGIN ${CRON_MANAGED_PREFIX} ${id}`
+  return `${CRON_BEGIN}${id}`
 }
 
 function cronBlockEnd(id: string): string {
-  return `# END ${CRON_MANAGED_PREFIX} ${id}`
+  return `${CRON_END}${id}`
 }
 
 function shellEscapeDoubleQuoted(value: string): string {
   return value.replace(/(["\\$`])/g, "\\$1")
-}
-
-function readUserCrontab(): string {
-  try {
-    return commandRunner().run("crontab", ["-l"])
-  } catch (error) {
-    const status = typeof error === "object" && error !== null ? (error as { status?: number }).status : undefined
-    const stderrValue =
-      typeof error === "object" && error !== null && "stderr" in error
-        ? (error as { stderr?: string | Buffer }).stderr
-        : undefined
-    const stderr = Buffer.isBuffer(stderrValue) ? stderrValue.toString("utf-8") : (stderrValue ?? "")
-    const noCrontab = status === 1 && (!stderr.trim() || /no crontab/i.test(stderr))
-    if (noCrontab) return ""
-    throw error
-  }
 }
 
 function writeUserCrontab(content: string): void {
@@ -1244,8 +1222,8 @@ function writeUserCrontab(content: string): void {
 function stripManagedCronBlocks(content: string, blockIds: Set<string>): { content: string; removed: number } {
   const lines = content ? content.split(/\r?\n/) : []
   const retained: string[] = []
-  const prefix = `# BEGIN ${CRON_MANAGED_PREFIX} `
-  const endPrefix = `# END ${CRON_MANAGED_PREFIX} `
+  const prefix = CRON_BEGIN
+  const endPrefix = CRON_END
   let removed = 0
 
   for (let index = 0; index < lines.length; ) {
@@ -1306,7 +1284,7 @@ function installCronJob(job: Job): void {
   ensureSupervisorScript()
 
   const blockId = cronBlockId(job)
-  const current = readUserCrontab()
+  const current = readCrontab()
   const stripped = stripManagedCronBlocks(current, new Set([blockId, cronLegacyBlockId(job)]))
   const block = [cronBlockStart(blockId), createCronEntry(job), cronBlockEnd(blockId)].join("\n")
   const next = [stripped.content.trim(), block].filter(Boolean).join("\n\n")
@@ -1316,7 +1294,7 @@ function installCronJob(job: Job): void {
 function uninstallCronJob(job: Job): void {
   if (!isCronAvailable()) return
 
-  const current = readUserCrontab()
+  const current = readCrontab()
   const stripped = stripManagedCronBlocks(current, new Set([cronBlockId(job), cronLegacyBlockId(job)]))
   if (stripped.removed === 0) return
   writeUserCrontab(stripped.content)
@@ -2449,16 +2427,6 @@ function describeCron(cron: string): string {
   return cron
 }
 
-function isPidAlive(pid: unknown): boolean {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // EPERM: the process exists but belongs to another user.
-    return (error as NodeJS.ErrnoException).code === "EPERM"
-  }
-}
 
 function hasLiveLock(scopeId: string, slug: string): boolean {
   try {
@@ -3522,17 +3490,37 @@ async function setupV2(ctx: PluginV2Context): Promise<() => Promise<void>> {
 // and `changed` fires when a job file or run lock in its scopes changes,
 // including runs the OS scheduler starts outside OpenCode.
 async function startJobFeed(ctx: PluginV2Context): Promise<() => Promise<void>> {
-  // No scopes while the state may not be created: watching them would.
-  const scopeIds = stateBlocked()
-    ? []
-    : uniqueStrings(
-        [ctx.location.directory, ctx.location.project.directory].map((dir) => deriveScopeId(normalizeWorkdirPath(dir)))
-      )
+  const locationScopes = uniqueStrings(
+    [ctx.location.directory, ctx.location.project.directory].map((dir) => deriveScopeId(normalizeWorkdirPath(dir)))
+  )
+  // No scopes while the state may not be created: watching them would. The
+  // sidebar's periodic `list` starts them once the gate opens.
+  let scopeIds: string[] = []
+  const watchers: FSWatcher[] = []
+  const startScopes = () => {
+    if (scopeIds.length > 0 || stateBlocked()) return
+    scopeIds = locationScopes
+    for (const scopeId of scopeIds) {
+      ensureScopeStorage(scopeId)
+      for (const dir of [scopeJobsDir(scopeId), scopeLocksDir(scopeId)]) {
+        try {
+          const watcher = watch(dir, () => notify(scopeId))
+          watcher.on("error", () => watcher.close())
+          watchers.push(watcher)
+        } catch (error) {
+          console.error(`[opencode-scheduler] cannot watch ${dir}:`, error)
+        }
+      }
+    }
+  }
 
   let registration: Awaited<ReturnType<typeof ctx.rpc.register<typeof SchedulerRpc>>>
   try {
     registration = await ctx.rpc.register(SchedulerRpc, {
-      list: async () => ({ scopeIds, jobs: listJobSummaries(scopeIds) }),
+      list: async () => {
+        startScopes()
+        return { scopeIds, jobs: listJobSummaries(scopeIds) }
+      },
     })
   } catch (error) {
     console.error("[opencode-scheduler] sidebar RPC unavailable:", error)
@@ -3551,19 +3539,7 @@ async function startJobFeed(ctx: PluginV2Context): Promise<() => Promise<void>> 
     )
   }
 
-  const watchers: FSWatcher[] = []
-  for (const scopeId of scopeIds) {
-    ensureScopeStorage(scopeId)
-    for (const dir of [scopeJobsDir(scopeId), scopeLocksDir(scopeId)]) {
-      try {
-        const watcher = watch(dir, () => notify(scopeId))
-        watcher.on("error", () => watcher.close())
-        watchers.push(watcher)
-      } catch (error) {
-        console.error(`[opencode-scheduler] cannot watch ${dir}:`, error)
-      }
-    }
-  }
+  startScopes()
 
   return async () => {
     for (const watcher of watchers) watcher.close()
