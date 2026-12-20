@@ -47,7 +47,7 @@ when it loads, so they need no update; a job whose prompt has a word like the ab
 keeps its old invocation and logs a warning until the prompt is reworded.
 
 Jobs store the invocation built for the host that created them, so keep OpenCode 1 and
-OpenCode 2 job storage (`~/.config/opencode/scheduler`) and scheduler units apart if
+OpenCode 2 job storage (the state root, see [Storage](#storage)) and scheduler units apart if
 both run on one machine.
 
 ### Sidebar (OpenCode 2)
@@ -206,18 +206,60 @@ The tool reports exactly how many artifacts were removed, grouped by location (j
 
 ### Storage
 
+The scheduler writes all its state under one state root: `$XDG_STATE_HOME/opencode-scheduler`
+when `XDG_STATE_HOME` is set to an absolute path, else `~/.local/state/opencode-scheduler`, on
+every platform. A relative `XDG_STATE_HOME` is ignored, as the XDG spec says, and so is one that
+puts the root inside `~/.config/opencode` (with a warning). Installed timers carry
+`XDG_STATE_HOME` when the root came from it, so the runs they start use the same root.
+
 | What | Where |
 |------|-------|
-| Job configs (scoped) | `~/.config/opencode/scheduler/scopes/<scopeId>/jobs/*.json` |
-| Run records (scoped) | `~/.config/opencode/scheduler/scopes/<scopeId>/runs/*.jsonl` |
-| Locks (scoped) | `~/.config/opencode/scheduler/scopes/<scopeId>/locks/*.json` |
-| Logs (scoped) | `~/.config/opencode/logs/scheduler/<scopeId>/*.log` |
-| Supervisor script | `~/.config/opencode/scheduler/supervisor.pl` |
+| Job configs (scoped) | `<root>/scopes/<scopeId>/jobs/*.json` |
+| Run records (scoped) | `<root>/scopes/<scopeId>/runs/*.jsonl` |
+| Locks (scoped) | `<root>/scopes/<scopeId>/locks/*.json` |
+| Logs (scoped) | `<root>/logs/<scopeId>/*.log` |
+| Supervisor script | `<root>/supervisor.pl` |
 | launchd plists (Mac) | `~/Library/LaunchAgents/com.opencode.job.<scopeId>.*.plist` |
 | systemd units (Linux) | `~/.config/systemd/user/opencode-job-<scopeId>-*.{service,timer}` |
 | Task Scheduler entries (Windows) | `\\OpenCode\\opencode-job-<scopeId>-*` |
 
-Legacy note: older versions stored jobs in `~/.config/opencode/jobs/*.json` and used unscoped unit names. `delete_job` removes both scoped and legacy artifacts.
+The OpenCode config folder `~/.config/opencode` is only read, so it can be read-only: the
+scheduler reads its config file `~/.config/opencode/opencode-scheduler.json` there, and legacy
+jobs from `~/.config/opencode/jobs/*.json` when that folder exists.
+
+Legacy note: versions before 1.2.0 stored jobs in `~/.config/opencode/jobs/*.json` and used
+unscoped unit names. `delete_job` and `cleanup_global` remove their timers but leave the legacy
+job files in place; `cleanup_global` lists them, for you to remove by hand.
+
+### Moving the State (1.7.0)
+
+Versions before 1.7.0 kept their state in the config folder (`~/.config/opencode/scheduler/`
+and `~/.config/opencode/logs/scheduler/`). On its first start, 1.7.0 copies that state to the
+state root once, and retargets the timers that still run the old supervisor:
+
+- **Copy.** Job files, run records and logs are copied (not moved: the old folder may be
+  read-only) with their modes and timestamps, plus write permission for you. Locks are not
+  copied. The copy goes to a temporary folder beside the root, renamed to the root when it is
+  complete. The old folder is never changed or deleted.
+- **Timers.** systemd units, launchd plists and the scheduler's crontab blocks whose command
+  names `~/.config/opencode/scheduler/supervisor.pl` are rewritten in place to the new
+  supervisor and job path, keeping their state: a disabled systemd timer stays disabled, an
+  unloaded launchd job stays unloaded, and the crontab outside those command lines is kept as
+  it is. Windows tasks run `opencode run` directly, so on Windows there is no timer step. A
+  timer whose job is not in the copied state is left as it is, with a warning.
+- **Not while a run is live.** If a scheduled run is in progress under the old supervisor, the
+  migration waits for the next start. A run that starts in the seconds between that check and
+  the timer step can overlap one started by the new supervisor.
+- **Until it finishes.** While the old state is not copied yet, the job tools return an error
+  saying the state migration has not finished. Once it is copied but some timer is not yet
+  retargeted (for example `systemctl --user daemon-reload` failed), `list_jobs`, `get_job`,
+  `job_logs` and the sidebar work, `list_jobs` notes how many timers still use the old
+  supervisor, and the tools that change jobs or start runs return a "not finished" error. While
+  another OpenCode process is migrating, the tools return "state migration in progress, try
+  again". Every step that did not finish is retried at the next start.
+- **Done.** `<root>/migrated.json` is written when every timer is retargeted. It lists the
+  timers left as they were (`strays`). Once it exists and those timers are dealt with, you can
+  remove `~/.config/opencode/scheduler/` and `~/.config/opencode/logs/scheduler/` by hand.
 
 ### Working Directory
 
@@ -235,7 +277,7 @@ Scopes are derived from the job's `workdir` (normalized absolute path). This iso
 
 - `list_jobs` defaults to the **current scope** (your current working directory).
 - Use `allScopes: true` to list jobs across all scopes.
-- Use `includeLegacy: true` to include pre-`v1.2.0` jobs stored in `~/.config/opencode/jobs`.
+- Use `includeLegacy: true` to include pre-`v1.2.0` jobs, read from `~/.config/opencode/jobs`.
 
 ### Attach URL (optional)
 
@@ -248,7 +290,7 @@ Update the standing-desk job to use attachUrl http://localhost:4096
 ## Project Philosophy
 
 - This plugin is intentionally a thin wrapper: it schedules `opencode run` via launchd/systemd/schtasks, with cron fallback when native backends are unavailable.
-- Logs are the source of truth for scheduled runs: `~/.config/opencode/logs/*.log`.
+- Logs are the source of truth for scheduled runs: `<root>/logs/<scopeId>/*.log` (see [Storage](#storage)).
 - Resiliency/reporting roadmap (not implemented): `PRD-resilient-execution.md`.
 
 ### Built-in Skill Templates

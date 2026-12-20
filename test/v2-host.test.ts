@@ -24,7 +24,7 @@ async function host(
   const workdir = join(dir, "proj")
   const proc = Bun.spawn(["bun", FIXTURE, JSON.stringify({ workdir, calls: [], ...input })], {
     cwd: workdir,
-    env: { ...process.env, HOME: dir },
+    env: { ...process.env, HOME: dir, XDG_STATE_HOME: "" },
     stdout: "pipe",
     stderr: "pipe",
   })
@@ -72,7 +72,7 @@ describe("OpenCode 2 tools refuse prompt words read as flags", () => {
 describe("plugin start on OpenCode 2", () => {
   test("rewrites invocations stored in the old -- form", async () => {
     const dir = home()
-    const jobsDir = join(dir, ".config/opencode/scheduler/scopes/legacy-scope/jobs")
+    const jobsDir = join(dir, ".local/state/opencode-scheduler/scopes/legacy-scope/jobs")
     mkdirSync(jobsDir, { recursive: true })
     const old = join(jobsDir, "old.json")
     const refused = join(jobsDir, "refused.json")
