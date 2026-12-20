@@ -2,7 +2,8 @@
 // runner (src/host.ts), so tests never reach the backends of the machine they
 // run on. Its state lives in a JSON file, written after every call, so it
 // survives a fixture process that exits mid-migration (a simulated crash).
-import { existsSync, readFileSync, writeFileSync } from "fs"
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "fs"
+import { join } from "path"
 import type { CommandRunner } from "../../src/host"
 
 export interface BackendState {
@@ -12,8 +13,15 @@ export interface BackendState {
   crontab: string | null
   // launchd labels loaded, with the ProgramArguments of the plist loaded.
   loaded: Record<string, string[]>
+  // What systemd has loaded: the file name of every *.service unit re-read at
+  // the last successful daemon-reload, with the double-quoted words of its
+  // ExecStart line. Missing in state files written before it existed.
+  systemdLoaded: Record<string, string[]>
   systemdAvailable: boolean
   crontabAvailable: boolean
+  // `launchctl list <label>` prints keys and strings unquoted, as some macOS
+  // versions do.
+  launchctlUnquoted?: boolean
   // A call whose joined command line is `match`, or starts with `match` and a
   // space, fails, `times` times (default: always). "crontab -" matches the
   // write, not "crontab -l".
@@ -28,6 +36,7 @@ export function initialBackendState(overrides: Partial<BackendState> = {}): Back
     calls: [],
     crontab: null,
     loaded: {},
+    systemdLoaded: {},
     systemdAvailable: true,
     crontabAvailable: true,
     fail: [],
@@ -59,7 +68,10 @@ export function plistProgramArguments(content: string): string[] {
   return Array.from(block[1].matchAll(/<string>([\s\S]*?)<\/string>/g), (m) => unescapeXml(m[1]))
 }
 
-function launchctlList(label: string, args: string[]): string {
+function launchctlList(label: string, args: string[], unquoted = false): string {
+  if (unquoted) {
+    return `{\n    Label = ${label};\n    LastExitStatus = 0;\n    ProgramArguments = ( ${args.join("; ")};);\n};\n`
+  }
   const quoted = args.map((arg) => `\t\t"${arg.replace(/(["\\])/g, "\\$1")}";`).join("\n")
   return `{\n\t"Label" = "${label}";\n\t"LastExitStatus" = 0;\n\t"ProgramArguments" = (\n${quoted}\n\t);\n};\n`
 }
@@ -72,10 +84,57 @@ function failure(message: string, status = 1): Error {
   return Object.assign(new Error(message), { status, stderr: message })
 }
 
+// The double-quoted words of a systemd ExecStart line, with systemd's
+// unescaping: \x -> x, %% -> %.
+function execStartWords(line: string): string[] {
+  const words: string[] = []
+  for (const match of line.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+    words.push(match[1].replace(/\\(.)/g, "$1").replace(/%%/g, "%"))
+  }
+  return words
+}
+
+// What `systemctl --user show -p ExecStart --value <name>` prints for a unit
+// loaded with `words` (the real format).
+function showOutput(words: string[]): string {
+  return `{ path=${words[0]} ; argv[]=${words.join(" ")} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n`
+}
+
 export function backendRunner(statePath: string): CommandRunner {
   const apply = (state: BackendState, command: string, args: string[], input?: string): string => {
     if (command === "systemctl") {
       if (!state.systemdAvailable) throw failure("Failed to connect to bus")
+      // A state file written before systemdLoaded existed reads as none loaded.
+      const loaded = state.systemdLoaded ?? {}
+      if (args[0] === "--user" && args[1] === "show" && args[2] === "-p" && args[3] === "ExecStart" && args[4] === "--value") {
+        const words = loaded[args[5]]
+        if (!words) return "\n"
+        return showOutput(words)
+      }
+      if (args[0] === "--user" && args[1] === "daemon-reload") {
+        // systemd re-reads the unit folder: a unit is loaded with the words of
+        // its ExecStart line as they are on disk now.
+        const dir = join(process.env.HOME!, ".config", "systemd", "user")
+        let names: string[] = []
+        try {
+          names = readdirSync(dir)
+        } catch {
+          // No unit folder: nothing is loaded.
+        }
+        for (const name of names) {
+          if (!name.endsWith(".service")) continue
+          let content: string
+          try {
+            content = readFileSync(join(dir, name), "utf-8")
+          } catch {
+            continue
+          }
+          const execStart = content.split(/\r?\n/).find((line) => line.startsWith("ExecStart="))
+          if (!execStart) continue
+          loaded[name] = execStartWords(execStart)
+        }
+        state.systemdLoaded = loaded
+      }
       return ""
     }
     if (command === "launchctl") {
@@ -83,7 +142,7 @@ export function backendRunner(statePath: string): CommandRunner {
       if (action === "list") {
         const loaded = state.loaded[target]
         if (!loaded) throw failure(`Could not find service "${target}" in domain for port`, 113)
-        return launchctlList(target, loaded)
+        return launchctlList(target, loaded, state.launchctlUnquoted)
       }
       const content = readFileSync(target, "utf-8")
       const label = plistLabel(content)

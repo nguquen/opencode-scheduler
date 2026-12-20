@@ -15,6 +15,7 @@ import {
   newJobPath,
   newLogPath,
   plistPath,
+  snapshot,
   startPlugin,
   systemdUnitPath,
   type Home,
@@ -24,6 +25,11 @@ afterEach(cleanupHomes)
 
 // The PATH every installed timer sets (getEnhancedPath of src/index.ts).
 const TIMER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+const scheduleCall = (home: Home): [string, Record<string, unknown>] => [
+  "schedule_job",
+  { name: "nightly", schedule: "0 9 * * *", prompt: "Run the report.", scopeRoot: home.workdir },
+]
 
 describe("resolveStateRoot", () => {
   const home = "/tmp/opencode/state-root-test-home"
@@ -98,6 +104,27 @@ describe("resolveStateRoot", () => {
     }
   })
 
+  test("a default root that links into the config folder is unusable", () => {
+    mkdirSync("/tmp/opencode", { recursive: true })
+    const dir = mkdtempSync("/tmp/opencode/state-root-link-")
+    try {
+      const config = join(dir, ".config", "opencode")
+      mkdirSync(join(config, "state"), { recursive: true })
+      mkdirSync(join(dir, ".local"))
+      symlinkSync(join(config, "state"), join(dir, ".local", "state"))
+      for (const env of [{}, { XDG_STATE_HOME: join(config, "x") }]) {
+        const result = resolveStateRoot(env, dir)
+        expect(result.root).toBe(join(dir, ".local", "state", "opencode-scheduler"))
+        expect(result.unusable).toBeDefined()
+        expect(result.unusable!.startsWith("[opencode-scheduler]")).toBe(true)
+      }
+      // An XDG root outside the config folder is still used.
+      expect(resolveStateRoot({ XDG_STATE_HOME: join(dir, "xdg") }, dir).unusable).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("the parent of the config folder is not inside it", () => {
     const result = resolveStateRoot({ XDG_STATE_HOME: join(home, ".config") }, home)
     expect(result.root).toBe(join(home, ".config", "opencode-scheduler"))
@@ -106,12 +133,22 @@ describe("resolveStateRoot", () => {
   })
 })
 
-describe("schedule_job names the default state root", () => {
-  const scheduleCall = (home: Home): [string, Record<string, unknown>] => [
-    "schedule_job",
-    { name: "nightly", schedule: "0 9 * * *", prompt: "Run the report.", scopeRoot: home.workdir },
-  ]
+describe("an unusable state root", () => {
+  test("every tool refuses and nothing is written under the config folder", async () => {
+    const home = makeHome({ crontabAvailable: false })
+    mkdirSync(join(home.config, "state"), { recursive: true })
+    mkdirSync(join(home.dir, ".local"))
+    symlinkSync(join(home.config, "state"), join(home.dir, ".local", "state"))
+    const before = snapshot(home.config)
+    const result = await startPlugin(home, { calls: [scheduleCall(home), ["list_jobs", { scopeRoot: home.workdir }], ["get_version", {}]] })
+    expect(result.code).toBe(0)
+    for (const output of result.outputs) expect(output).toContain("lies inside")
+    expect(result.stderr).toContain("lies inside")
+    expect(snapshot(home.config)).toEqual(before)
+  }, 20_000)
+})
 
+describe("schedule_job names the default state root", () => {
   test("systemd: unit and timer name the root's supervisor and job", async () => {
     const home = makeHome()
     const result = await startPlugin(home, { calls: [scheduleCall(home)] })
@@ -180,11 +217,6 @@ describe("schedule_job names the default state root", () => {
 })
 
 describe("timers escape a state root with a space, an & and a %", () => {
-  const scheduleCall = (home: Home): [string, Record<string, unknown>] => [
-    "schedule_job",
-    { name: "nightly", schedule: "0 9 * * *", prompt: "Run the report.", scopeRoot: home.workdir },
-  ]
-
   // XDG_STATE_HOME with a space, an & and a %, so the root has all three.
   function escaping(home: Home) {
     const xdg = join(home.dir, "state dir & 100%")

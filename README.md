@@ -209,8 +209,12 @@ The tool reports exactly how many artifacts were removed, grouped by location (j
 The scheduler writes all its state under one state root: `$XDG_STATE_HOME/opencode-scheduler`
 when `XDG_STATE_HOME` is set to an absolute path, else `~/.local/state/opencode-scheduler`, on
 every platform. A relative `XDG_STATE_HOME` is ignored, as the XDG spec says, and so is one that
-puts the root inside `~/.config/opencode` (with a warning). Installed timers carry
-`XDG_STATE_HOME` when the root came from it, so the runs they start use the same root.
+puts the root inside `~/.config/opencode`, even through a symbolic link, or that holds a control
+character such as a newline, which no unit file or crontab line can hold (each with a warning).
+If `~/.local/state` itself leads into `~/.config/opencode`, the scheduler writes nothing and every
+tool says so until `XDG_STATE_HOME` points elsewhere. The scheduler creates the root private
+(mode 0700). Installed timers carry `XDG_STATE_HOME` when the root came from it, so the runs they
+start use the same root.
 
 | What | Where |
 |------|-------|

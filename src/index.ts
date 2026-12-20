@@ -54,6 +54,7 @@ const SCHEDULER_CONFIG = join(OPENCODE_CONFIG, "opencode-scheduler.json")
 // Everything the scheduler writes.
 const STATE = resolveStateRoot(process.env, homedir())
 if (STATE.warning) console.warn(STATE.warning)
+if (STATE.unusable) console.error(STATE.unusable)
 const STATE_ROOT = STATE.root
 const LOGS_DIR = join(STATE_ROOT, "logs")
 const SCOPES_DIR = join(STATE_ROOT, "scopes")
@@ -214,6 +215,7 @@ function migrateStoredInvocations(): void {
 // Versions before 1.7.0 kept their state in the config folder. It is copied
 // to the state root once, at plugin start (see state-dir.ts).
 function runStateMigration(): void {
+  if (STATE.unusable) return
   try {
     migrateState({
       home: homedir(),
@@ -250,6 +252,7 @@ function loadMigratedJob(scopeId: string, slug: string): Job | null {
 // True while nothing may create or change the state root: another process is
 // migrating it, or the old state is not copied yet.
 function stateBlocked(): boolean {
+  if (STATE.unusable) return true
   const gate = stateGate(MIGRATION).kind
   return gate === "in-progress" || gate === "not-copied"
 }
@@ -272,6 +275,7 @@ function unfinishedMessage(count: number): string {
 // The error a tool returns instead of running, or undefined when it may run.
 // Every tool waits for the copy; only mutations wait for the timers.
 function stateGateMessage(name: string): string | undefined {
+  if (STATE.unusable) return STATE.unusable
   const gate = stateGate(MIGRATION)
   switch (gate.kind) {
     case "in-progress":

@@ -31,6 +31,7 @@ export const CRON_BEGIN = "# BEGIN opencode-scheduler "
 export const CRON_END = "# END opencode-scheduler "
 // Nested takeovers of claims left by dead processes, at most.
 const TAKEOVER_DEPTH = 8
+const CLAIM_STALE_MS = 60_000
 
 export function opencodeConfigDir(home: string): string {
   return join(home, ".config", "opencode")
@@ -42,6 +43,9 @@ export interface StateRoot {
   // the `opencode run` they start resolves the same root.
   xdgStateHome?: string
   warning?: string
+  // Set when even the default root lies inside the config folder (through a
+  // symbolic link): nothing may be written, every tool returns this.
+  unusable?: string
 }
 
 function isInside(child: string, parent: string): boolean {
@@ -66,7 +70,23 @@ function resolveExisting(path: string): string {
   }
 }
 
+function insideConfig(root: string, home: string): boolean {
+  const config = opencodeConfigDir(home)
+  return isInside(root, config) || isInside(resolveExisting(root), resolveExisting(config))
+}
+
 export function resolveStateRoot(env: NodeJS.ProcessEnv, home: string): StateRoot {
+  const resolved = resolveXdgRoot(env, home)
+  if (resolved.xdgStateHome === undefined && insideConfig(resolved.root, home)) {
+    return {
+      ...resolved,
+      unusable: `${LOG} the state root ${resolved.root} lies inside ${opencodeConfigDir(home)} through a symbolic link, and the scheduler does not write there; point XDG_STATE_HOME at another absolute folder`,
+    }
+  }
+  return resolved
+}
+
+function resolveXdgRoot(env: NodeJS.ProcessEnv, home: string): StateRoot {
   const fallback = join(home, ".local", "state", "opencode-scheduler")
   const xdg = env.XDG_STATE_HOME
   // The XDG spec: a relative path is invalid and is ignored.
@@ -77,7 +97,7 @@ export function resolveStateRoot(env: NodeJS.ProcessEnv, home: string): StateRoo
   }
   const root = join(resolve(xdg), "opencode-scheduler")
   const config = opencodeConfigDir(home)
-  if (isInside(root, config) || isInside(resolveExisting(root), resolveExisting(config))) {
+  if (insideConfig(root, home)) {
     return {
       root: fallback,
       warning: `${LOG} XDG_STATE_HOME (${xdg}) lies inside ${config}, which the scheduler does not write to; using ${fallback}`,
@@ -197,6 +217,14 @@ function createExclusive(path: string, content: string): boolean {
   }
 }
 
+function olderThan(path: string, ms: number): boolean {
+  try {
+    return Date.now() - statSync(path).mtimeMs > ms
+  } catch {
+    return false
+  }
+}
+
 function pidOf(content: string): number | undefined {
   const pid = Number.parseInt(content.trim(), 10)
   return Number.isInteger(pid) && pid > 0 ? pid : undefined
@@ -207,14 +235,16 @@ function pidOf(content: string): number | undefined {
 // and it re-reads `path` under that claim, so two processes that both saw the
 // same dead pid cannot both take it. Nothing is removed that another process
 // may own: `path` is replaced by a rename, and a claim is removed only by the
-// process it names. A claim left by a dead process is taken over the same
-// way, one level down.
+// process it names. A claim left by a dead process, or older than 60 s (a
+// claim lives for milliseconds, so its pid was reused), is taken over the
+// same way, one level down.
 function replaceDead(path: string, seen: string, own: string, depth = 0): boolean {
   if (depth > TAKEOVER_DEPTH) return false
   const claim = `${path}.takeover-${pidOf(seen) ?? 0}`
   if (!createExclusive(claim, own)) {
     const claimSeen = readText(claim)
-    if (claimSeen === undefined || isPidAlive(pidOf(claimSeen))) return false
+    if (claimSeen === undefined) return false
+    if (isPidAlive(pidOf(claimSeen)) && !olderThan(claim, CLAIM_STALE_MS)) return false
     if (!replaceDead(claim, claimSeen, own, depth + 1)) return false
   }
   try {
@@ -311,6 +341,9 @@ interface PendingFile {
   version: string
   createdAt: string
   entries: PendingEntry[]
+  // Jobs (`<scopeId>/<slug>`) a timer already runs on the new supervisor:
+  // their new state is the truth, never copied over again.
+  live?: string[]
 }
 
 // Locks are not copied: a run of the old supervisor is not live here (the
@@ -318,15 +351,6 @@ interface PendingFile {
 function copyOldState(paths: MigrationPaths, version: string, supervisorScript: string): void {
   // Private, as the XDG spec says for a base directory it creates.
   mkdirSync(dirname(paths.root), { recursive: true, mode: 0o700 })
-  // Copies left by a process that died mid-copy.
-  const prefix = `${basename(paths.root)}.tmp-`
-  for (const name of readdirSync(dirname(paths.root))) {
-    if (!name.startsWith(prefix)) continue
-    const pid = Number(name.slice(prefix.length))
-    if (Number.isInteger(pid) && pid !== process.pid && !isPidAlive(pid)) {
-      rmSync(join(dirname(paths.root), name), { recursive: true, force: true })
-    }
-  }
   const tmp = `${paths.root}.tmp-${process.pid}`
   rmSync(tmp, { recursive: true, force: true })
   mkdirSync(tmp, { mode: 0o700 })
@@ -344,7 +368,7 @@ function copyOldState(paths: MigrationPaths, version: string, supervisorScript: 
   }
 }
 
-// The old state is a job's truth until its timer runs the new supervisor:
+// The old state is a job's truth until a timer runs it on the new supervisor:
 // copied again right before that timer goes live.
 function recopyJob(paths: MigrationPaths, scopeId: string, slug: string): void {
   const pairs: [string, string][] = [
@@ -440,10 +464,18 @@ function timerFor(paths: MigrationPaths, timer: Omit<OldTimer, "scopeId" | "slug
   return { ...timer, ...oldJobOf(paths, timer.jobPath) }
 }
 
+function fromBytes(text: string): string {
+  return Buffer.from(text, "latin1").toString("utf-8")
+}
+
+function toBytes(text: string): string {
+  return Buffer.from(text, "utf-8").toString("latin1")
+}
+
 // The user's crontab as `crontab -l` prints it; "" when there is none.
-export function readCrontab(): string {
+export function readCrontab(encoding: "utf-8" | "latin1" = "utf-8"): string {
   try {
-    return commandRunner().run("crontab", ["-l"])
+    return commandRunner().run("crontab", ["-l"], { encoding })
   } catch (error) {
     const status = typeof error === "object" && error !== null ? (error as { status?: number }).status : undefined
     const stderrValue =
@@ -560,6 +592,7 @@ function readPending(paths: MigrationPaths): PendingFile {
     version: parsed.version ?? "unknown",
     createdAt: parsed.createdAt ?? new Date().toISOString(),
     entries: valid,
+    live: Array.isArray(parsed.live) ? parsed.live.filter((key): key is string => typeof key === "string") : [],
   }
 }
 
@@ -573,7 +606,10 @@ export function countUnfinishedTimers(
   let pending: PendingEntry[] = []
   try {
     pending = readPending(paths).entries
-  } catch {}
+  } catch (error) {
+    // A journal that exists but cannot be read may hold unfinished entries.
+    if (errorCode(error) !== "ENOENT") return 1
+  }
   const ids = new Set(pending.map((entry) => entry.id))
   let old: OldTimer[]
   try {
@@ -661,25 +697,62 @@ class Retarget<J> {
     return job
   }
 
+  private recopy(entry: { scopeId: string; slug: string }): void {
+    if (this.pending.live?.includes(`${entry.scopeId}/${entry.slug}`)) return
+    recopyJob(this.paths, entry.scopeId, entry.slug)
+  }
+
+  // A timer of these jobs now runs the new supervisor: a second timer of the
+  // same job (a systemd unit left beside a cron block) must not copy the old
+  // state over the runs it records.
+  private markLive(entries: { scopeId: string; slug: string }[]): void {
+    const live = new Set(this.pending.live ?? [])
+    for (const entry of entries) live.add(`${entry.scopeId}/${entry.slug}`)
+    this.pending.live = [...live]
+    this.save()
+  }
+
+  // True when systemd already runs the unit on the new supervisor: the reload
+  // of an earlier start succeeded and the process ended before the entry was
+  // removed.
+  private systemdActive(entry: PendingEntry): boolean {
+    try {
+      const output = commandRunner().run("systemctl", ["--user", "show", "-p", "ExecStart", "--value", basename(entry.id)])
+      return output.includes(` ${join(this.paths.root, "supervisor.pl")} `)
+    } catch {
+      return false
+    }
+  }
+
   private fail(entry: { backend: string; id: string }, error: unknown): void {
     console.error(`${LOG} cannot retarget ${entry.backend} timer ${entry.id} to ${this.paths.root}; retried at the next start:`, message(error))
   }
 
-  run(): OldTimer[] {
+  // The strays, and whether every timer could be listed.
+  run(): { strays: OldTimer[]; listed: boolean } {
+    let listed = true
     // Read once: the scan and the rewrite work on the same text.
     let crontab: string | undefined
     if (this.options.platform !== "win32" && this.options.cronAvailable()) {
       try {
-        crontab = readCrontab()
+        // As bytes, so a line that is not UTF-8 is written back unchanged.
+        crontab = readCrontab("latin1")
       } catch (error) {
+        listed = false
         console.error(`${LOG} cannot read the crontab; retried at the next start:`, message(error))
       }
     }
 
     let old: OldTimer[]
     try {
-      old = findOldTimers(this.paths, this.options.platform, () => crontab !== undefined, crontab)
+      old = findOldTimers(
+        this.paths,
+        this.options.platform,
+        () => crontab !== undefined,
+        crontab === undefined ? undefined : fromBytes(crontab)
+      )
     } catch (error) {
+      listed = false
       console.error(`${LOG} cannot list the timers to retarget; retried at the next start:`, message(error))
       old = []
     }
@@ -699,7 +772,7 @@ class Retarget<J> {
     for (const entry of this.entries.filter((e) => e.backend === "launchd")) this.launchd(entry)
     for (const timer of targets.filter((t) => t.backend === "launchd" && !pendingIds.has(t.id))) this.launchd(timer)
     if (crontab !== undefined) this.cron(crontab)
-    return strays
+    return { strays, listed }
   }
 
   // systemd: copy the job again, rewrite the .service (the .timer holds no
@@ -711,11 +784,16 @@ class Retarget<J> {
     for (const item of items) {
       let entry: PendingEntry | undefined
       try {
+        if ("previous" in item && this.systemdActive(item)) {
+          this.markLive([item])
+          this.remove(item)
+          continue
+        }
         entry =
           "previous" in item
             ? item
             : this.add({ backend: "systemd", id: item.id, scopeId: item.scopeId!, slug: item.slug!, previous: readFileSync(item.id, "utf-8") })
-        recopyJob(this.paths, entry.scopeId, entry.slug)
+        this.recopy(entry)
         writeAtomic(entry.id, this.options.hooks.systemdService(this.job(entry)))
         ready.push(entry)
       } catch (error) {
@@ -736,6 +814,7 @@ class Retarget<J> {
       for (const entry of ready) this.fail(entry, error)
       return
     }
+    this.markLive(ready)
     for (const entry of ready) this.remove(entry)
   }
 
@@ -746,9 +825,15 @@ class Retarget<J> {
     } catch {
       return null
     }
-    const block = output.match(/"ProgramArguments"\s*=\s*\(([\s\S]*?)\);/)
+    // `"ProgramArguments" = ( "a"; "b"; );`, unquoted on some macOS versions.
+    const block = output.match(/"?ProgramArguments"?\s*=\s*\(([\s\S]*?)\);/)
     if (!block) return undefined
-    return quotedStrings(block[1], (value) => value.replace(/\\(.)/g, "$1"))[1]
+    const quoted = quotedStrings(block[1], (value) => value.replace(/\\(.)/g, "$1"))
+    if (quoted.length > 0) return quoted[1]
+    return block[1]
+      .split(";")
+      .map((value) => value.trim())
+      .filter(Boolean)[1]
   }
 
   // launchd: write the plist; reload it only if the label was loaded. A label
@@ -777,7 +862,7 @@ class Retarget<J> {
       const label = entry.label!
 
       if (!entry.wasLoaded) {
-        recopyJob(this.paths, entry.scopeId, entry.slug)
+        this.recopy(entry)
         writeAtomic(entry.id, content)
         this.remove(entry)
         return
@@ -786,10 +871,11 @@ class Retarget<J> {
       const loaded = this.loadedSupervisor(label)
       if (loaded === newSupervisor) {
         // Loaded on the new supervisor before the entry was removed.
+        this.markLive([entry])
         this.remove(entry)
         return
       }
-      recopyJob(this.paths, entry.scopeId, entry.slug)
+      this.recopy(entry)
       writeAtomic(entry.id, content)
       if (loaded !== null) commandRunner().run("launchctl", ["unload", entry.id])
       try {
@@ -804,6 +890,7 @@ class Retarget<J> {
       }
       const now = this.loadedSupervisor(label)
       if (now !== newSupervisor) throw new Error(`launchctl list ${label} shows ${now ?? "no ProgramArguments"}, not ${newSupervisor}`)
+      this.markLive([entry])
       this.remove(entry)
     } catch (error) {
       this.fail(item, error)
@@ -816,16 +903,17 @@ class Retarget<J> {
     // A pending block either was written (no longer in the text) or still
     // names the old supervisor and is found again below.
     for (const entry of this.entries.filter((e) => e.backend === "cron")) this.remove(entry)
+    // `text` holds bytes; lines are matched as UTF-8 and written as bytes.
     const lines = text.split("\n")
-    const found = oldCronLines(this.paths, lines)
+    const found = oldCronLines(this.paths, lines.map(fromBytes))
     const entries: PendingEntry[] = []
     for (const { index, blockId, comment, timer } of found) {
       if (!timer.scopeId || !timer.slug || !existsSync(newJobPath(this.paths, timer.scopeId, timer.slug))) continue
       try {
         const replacement = this.options.hooks.cronEntry(this.job({ scopeId: timer.scopeId, slug: timer.slug }))
         const cr = lines[index].endsWith("\r") ? "\r" : ""
-        entries.push({ backend: "cron", id: blockId, scopeId: timer.scopeId, slug: timer.slug, previous: lines[index] })
-        lines[index] = `${comment}${replacement}${cr}`
+        entries.push({ backend: "cron", id: blockId, scopeId: timer.scopeId, slug: timer.slug, previous: fromBytes(lines[index]) })
+        lines[index] = `${toBytes(`${comment}${replacement}`)}${cr}`
       } catch (error) {
         this.fail(timer, error)
       }
@@ -833,34 +921,47 @@ class Retarget<J> {
     if (entries.length === 0) return
     try {
       for (const entry of entries) this.add(entry)
-      for (const entry of entries) recopyJob(this.paths, entry.scopeId, entry.slug)
-      commandRunner().run("crontab", ["-"], { input: lines.join("\n") })
+      for (const entry of entries) this.recopy(entry)
+      commandRunner().run("crontab", ["-"], { input: lines.join("\n"), encoding: "latin1" })
     } catch (error) {
       for (const entry of entries) this.fail(entry, error)
       return
     }
+    // A commented-out line runs nothing.
+    this.markLive(entries.filter((entry) => !found.find((line) => line.blockId === entry.id)?.comment))
     for (const entry of entries) this.remove(entry)
   }
 }
 
 function liveOldRun(paths: MigrationPaths): string | undefined {
+  // A lock that cannot be read may belong to a live run: only a missing one,
+  // or one that is not JSON, counts as no run.
   let scopes: string[]
   try {
     scopes = readdirSync(paths.oldScopes)
-  } catch {
-    return undefined
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined
+    return paths.oldScopes
   }
   for (const scope of scopes) {
     const locks = join(paths.oldScopes, scope, "locks")
     let files: string[]
     try {
       files = readdirSync(locks).filter((name) => name.endsWith(".json"))
-    } catch {
-      continue
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") continue
+      return locks
     }
     for (const file of files) {
+      let raw: string
       try {
-        const lock = JSON.parse(readFileSync(join(locks, file), "utf-8")) as { pid?: unknown }
+        raw = readFileSync(join(locks, file), "utf-8")
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") continue
+        return join(locks, file)
+      }
+      try {
+        const lock = JSON.parse(raw) as { pid?: unknown }
         if (isPidAlive(lock.pid)) return join(locks, file)
       } catch {}
     }
@@ -932,7 +1033,10 @@ export function migrateState<J>(options: MigrationOptions<J>): MigrationResult {
     }
 
     const retarget = new Retarget(paths, options)
-    const strays = retarget.run()
+    const { strays, listed } = retarget.run()
+    // A start that could not list every timer may have missed a stray the
+    // marker must name: the next start lists them again.
+    if (!listed) return { outcome: "unfinished", strays }
     const remaining = countUnfinishedTimers(paths, options.platform, options.cronAvailable)
     if (remaining > 0) return { outcome: "unfinished", remaining, strays }
     writeMarker(paths, options.version, strays)

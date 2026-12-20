@@ -8,6 +8,9 @@ export interface CommandOptions {
   input?: string
   env?: NodeJS.ProcessEnv
   timeout?: number
+  // "latin1" maps every byte of stdout and input to one character and back,
+  // for text that must keep bytes that are not UTF-8. Default "utf-8".
+  encoding?: "utf-8" | "latin1"
 }
 
 export interface CommandRunner {
@@ -20,9 +23,10 @@ export interface CommandRunner {
 
 export const defaultCommandRunner: CommandRunner = {
   run(command, args, options = {}) {
+    const encoding = options.encoding ?? "utf-8"
     return execFileSync(command, args, {
-      encoding: "utf-8",
-      input: options.input,
+      encoding,
+      input: options.input === undefined ? undefined : Buffer.from(options.input, encoding),
       env: options.env,
       timeout: options.timeout,
       stdio: ["pipe", "pipe", "pipe"],
